@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Global rules",
+    "description": "Manage a library of complete Markdown rules in Settings → Global rules and select which DSH workspaces use each AGENTS.md. Compare and approve changes before replacing files; edits sync to linked workspaces, and backups preserve original files for restoration. Native global rules remain separate. Disabling or uninstalling the plugin leaves distributed files in place for DSH to load."
+  }
+}

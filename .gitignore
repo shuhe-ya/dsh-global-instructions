@@ -1,0 +1,20 @@
+# Public distribution allowlist. Keep local rules, credentials and backups out.
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/package.json
+!/cordis.patch.yml
+!/icon.svg
+!/client.js
+!/index.js
+!/library.js
+!/rules.js
+!/locale/
+!/locale/en.json
+!/locale/zh.json
+!/test/
+!/test/editor.test.js
+!/test/library.test.js
+!/test/manager.test.js
+!/test/rules.test.js
