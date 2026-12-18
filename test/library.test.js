@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtempDisposable, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -849,4 +850,79 @@ test('duplicate directory targets in one assign batch are rejected and formatOnl
   assert.equal(cmp.before, null)
   assert.equal(cmp.after, '')
   assert.equal(cmp.formatOnly, false)
+})
+
+test('an interrupted first catalog remains read-only on reopen and accepts a later commit', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const f = await fixture(t)
+  const folder = join(f.home, 'local-global-instructions')
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    const publish = fs.link
+    fs.link = async (from, to) => {
+      await publish(from, to)
+      if (to === process.argv[1] + '/local-global-instructions/catalog.json') process.exit(73)
+    }
+    syncBuiltinESMExports()
+    const { createLibrary } = await import(process.argv[2])
+    const library = createLibrary(process.argv[1], { get: () => undefined, list: () => [] })
+    const catalog = await library({ action: 'catalog' })
+    const review = await library({ action: 'review', change: {
+      op: 'save', id: null, name: 'Interrupted', content: 'first', revision: catalog.revision,
+    } })
+    await library({ action: 'commit', token: review.token, approvals: [] })
+  `, f.home, new URL('../library.js', import.meta.url).href], { encoding: 'utf8', timeout: 5000 })
+  assert.equal(child.status, 73, child.stderr)
+  const files = await readdir(folder)
+  const restarted = createLibrary(f.home, f.registry)
+  const catalog = await restarted({ action: 'catalog' })
+  assert.deepEqual(catalog.documents.map(doc => doc.name), ['Interrupted'])
+  assert.deepEqual(await readdir(folder), files)
+  const review = await restarted({ action: 'review', change: {
+    op: 'save', id: null, name: 'Next', content: 'second', revision: catalog.revision,
+  } })
+  const result = await restarted({ action: 'commit', token: review.token, approvals: [] })
+  assert.equal(result.complete, true)
+  assert.equal(result.catalog.documents.length, 2)
+  assert.ok((await readdir(folder)).every(file => !/\.(tmp|staging)$/.test(file) && file !== 'writing.lock'))
+})
+
+test('an interrupted first distribution keeps its original-absence provenance when unlinked', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const f = await fixture(t)
+  const { id } = await f.save('Shared', 'distributed')
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    const publish = fs.link
+    fs.link = async (from, to) => {
+      await publish(from, to)
+      if (to === process.argv[3] + '/AGENTS.md') process.exit(73)
+    }
+    syncBuiltinESMExports()
+    const { createLibrary } = await import(process.argv[2])
+    const workspace = { id: 'a', title: 'A', path: process.argv[3] }
+    const library = createLibrary(process.argv[1], {
+      get: id => id === 'a' ? workspace : undefined, list: () => [workspace],
+    })
+    const catalog = await library({ action: 'catalog' })
+    const review = await library({ action: 'review', change: {
+      op: 'assign', id: process.argv[4], workspaceIds: ['a'], revision: catalog.revision,
+    } })
+    await library({ action: 'commit', token: review.token, approvals: [] })
+  `, f.home, new URL('../library.js', import.meta.url).href, f.path('a'), id], { encoding: 'utf8', timeout: 5000 })
+  assert.equal(child.status, 73, child.stderr)
+  const files = await readdir(f.path('a'))
+  const catalog = await f.catalog()
+  assert.equal(catalog.documents[0].workspaces[0].workspaceId, 'a')
+  assert.deepEqual(await readdir(f.path('a')), files)
+  const review = await f.review({ op: 'assign', id, workspaceIds: [] })
+  assert.equal(review.items[0].kind, 'archive')
+  const result = await f.confirm(review)
+  assert.equal(result.complete, true)
+  await assert.rejects(stat(f.file('a')), { code: 'ENOENT' })
+  assert.deepEqual(await readdir(f.path('a')), [])
 })

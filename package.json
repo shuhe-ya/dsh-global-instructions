@@ -1,9 +1,17 @@
 {
   "name": "@local/dsh-global-instructions",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "license": "MIT",
   "description": "Manage native global instructions and assign a library of AGENTS.md documents to selected DSH workspaces.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shuhe-ya/dsh-global-instructions.git"
+  },
+  "homepage": "https://github.com/shuhe-ya/dsh-global-instructions#readme",
+  "bugs": "https://github.com/shuhe-ya/dsh-global-instructions/issues",
+  "keywords": ["deepseek-harness", "dsh-plugin", "agents-md", "workspace-rules"],
+  "icon": "./icon.svg",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -12,7 +20,7 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "rules.js", "library.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "files": ["index.js", "rules.js", "library.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "docs/icon-180.png", "README.md", "README.en.md", "LICENSE"],
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.js"
   },

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { chmod, link, mkdir, mkdtempDisposable, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -138,6 +139,70 @@ test('independent first saves cannot replace each other', async t => {
   const attempts = await Promise.allSettled([store, createRulesStore(home)].map((s, index) =>
     s.save({ revision: null, content: String(index) })))
   assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1)
+  assert.deepEqual(await readdir(home), ['AGENTS.md'])
+})
+
+test('a first save interrupted after publication remains readable and recovers on the next save', async t => {
+  const { home, file } = await fixture(t)
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { dirname } from 'node:path'
+    const publish = fs.link
+    fs.link = async (from, to) => {
+      await publish(from, to)
+      if (to === process.argv[1]) process.exit(73)
+    }
+    syncBuiltinESMExports()
+    const { createRulesStore } = await import(process.argv[2])
+    await createRulesStore(dirname(process.argv[1])).save({ revision: null, content: 'interrupted' })
+  `, file, new URL('../rules.js', import.meta.url).href], { encoding: 'utf8', timeout: 5000 })
+  assert.equal(child.status, 73, child.stderr)
+  const before = await readdir(home)
+  const restarted = createRulesStore(home)
+  const current = await restarted.load()
+  assert.equal(current.content, 'interrupted')
+  assert.equal((await restarted.status()).size, 'interrupted'.length)
+  assert.deepEqual(await readdir(home), before, 'reading must not clean up files')
+  await writeFile(file, 'external')
+  await assert.rejects(restarted.save({ revision: current.revision, content: 'stale' }), { code: 'changed' })
+  assert.equal((await restarted.load()).content, 'external')
+  const latest = await restarted.load()
+  await restarted.save({ revision: latest.revision, content: 'recovered' })
+  assert.equal((await createRulesStore(home).load()).content, 'recovered')
+  assert.deepEqual(await readdir(home), ['AGENTS.md'])
+})
+
+test('a real first-save cleanup permission failure is reported and can be recovered', {
+  skip: process.platform !== 'linux' || process.getuid?.() === 0,
+}, async t => {
+  const { home, file } = await fixture(t)
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { dirname } from 'node:path'
+    const publish = fs.link
+    fs.link = async (from, to) => {
+      await publish(from, to)
+      if (to === process.argv[1]) await fs.chmod(dirname(to), 0o500)
+    }
+    syncBuiltinESMExports()
+    const { createRulesStore } = await import(process.argv[2])
+    try {
+      await createRulesStore(dirname(process.argv[1])).save({ revision: null, content: 'permission failure' })
+      process.stdout.write(JSON.stringify({ saved: true }))
+    } catch (error) {
+      process.stdout.write(JSON.stringify({ error: error.code }))
+    }
+  `, file, new URL('../rules.js', import.meta.url).href], { encoding: 'utf8', timeout: 5000 })
+  await chmod(home, 0o700)
+  assert.equal(child.status, 0, child.stderr)
+  assert.deepEqual(JSON.parse(child.stdout), { error: 'EACCES' })
+  const restarted = createRulesStore(home)
+  const current = await restarted.load()
+  assert.equal(current.content, 'permission failure')
+  await restarted.save({ revision: current.revision, content: 'recovered' })
+  assert.equal((await restarted.load()).content, 'recovered')
   assert.deepEqual(await readdir(home), ['AGENTS.md'])
 })
 
