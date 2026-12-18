@@ -13,11 +13,11 @@ For example, A and B can share “Development rules” while C uses another docu
 | Document library + workspace selection | `AGENTS.md` at each selected workspace root | Confirmed workspace changes only; at most one library document per workspace |
 | Native global rules | `~/.dsh/AGENTS.md`, or `$DSH_HOME/AGENTS.md` | Workspaces that enable DSH's native rule loader, independent of library selection |
 
-This is a native-file manager, not an additional system-prompt injection hook. It does not concatenate library documents or change DSH's rule-loading order. **Saving a library document does not activate it in a workspace**: select the workspace and confirm synchronization first.
+This is a native-file manager, not an additional system-prompt injection hook. It does not concatenate library documents or change DSH's rule-loading order. **New or unassigned documents need workspace selection and confirmed synchronization after saving**. Confirming edits to an already-linked document attempts to sync its existing workspaces.
 
 ## Compatibility
 
-Tested on **DSH `0.3.0-rc.4`, Node.js `24.24.0`, Linux**, using the Web interface. Use a Node.js version supported by your DSH installation.
+Validated on **DSH `0.3.0-rc.4`, Node.js `24.24.0`, Linux** through automated tests, static UI-label review and runtime registration checks. Live browser visual verification was not performed. Use a Node.js version supported by your DSH installation.
 
 The manifest declares `engines.dsh: ^0.3.0-rc.4`; other DSH versions and operating systems have not been verified. There are no third-party runtime dependencies, install scripts or frontend build steps. Automatic recovery of a dead writer's lock uses Linux `/usr/bin/flock`; a lock is not removed unless its owner is confirmed to have exited.
 
@@ -71,7 +71,7 @@ Selecting checkboxes, viewing a comparison, going back or canceling does not wri
 - **Import file** reads the file selected on the browser's computer and sends the text to the DSH host as an independent library copy.
 - **Import from workspace** reads that workspace's existing `AGENTS.md`. It does not change the source file or link the workspace automatically.
 
-Click a card's name or **⋯ → View** to expand its saved body. The same menu offers **Edit**, **Copy** and **Delete**. Workspace paths disambiguate duplicate names. **Select all** and **Clear selection** affect registered workspaces only.
+Click a card's name or **⋯ → View** to expand its saved body, and choose the card's **Edit** button to modify it. The **⋯** menu offers viewing, copying and deleting. Workspace paths disambiguate duplicate names. **Select all** and **Clear selection** affect registered workspaces only.
 
 - Confirming an edit to a shared document attempts to sync its linked workspaces. External changes require review; failed items are reported separately.
 - To customize one workspace only, save a **Copy**, then switch that workspace to the copy. **Save as new** while editing an existing document also leaves the original document and its links unchanged.
@@ -82,7 +82,7 @@ Drafts can be resumed after closing Settings, but **refreshing the page discards
 
 ## File checks and failure handling
 
-The editor limit is **1 MiB of UTF-8 text**, not a guarantee that DSH loads the complete document. Library documents are normalized to LF without a UTF-8 BOM. Original workspace files are backed up as raw bytes. The native global editor preserves the existing file's BOM, line-ending style and ordinary permission bits.
+The editor limit is **1 MiB of UTF-8 text**, not a guarantee that DSH loads the complete document. Library documents are normalized to LF without a UTF-8 BOM. Original workspace files are backed up as raw bytes. The native global editor preserves BOM and ordinary permission bits and normalizes line endings to detected LF or CRLF. Consistently CRLF files remain CRLF; mixed line endings or standalone CR are not guaranteed to remain byte-for-byte unchanged.
 
 The plugin checks directory identity, file contents and permissions before review and checks again at commit. Required replacements must be compared and approved individually. Detected concurrent changes, unsafe paths, permission failures, links and special files stop the affected item. These checks are not a complete filesystem transaction or a substitute for project backups.
 
@@ -125,7 +125,7 @@ A failure before workspace-file publication does not establish a link. Cleanup f
 
 Open **⋯ → Native global rules** to edit the separate global file. Unlinking library documents does not turn it off. If it changes during editing, compare the latest text and merge manually; this separate editor does not use the library's backup/restore workflow.
 
-Workspace selection excludes DSH's home, the library, `~/.agents` and `$DSH_AGENTS_HOME`, including their canonical symlink targets. DSH may additionally load `CLAUDE.md`, `AGENTS.local.md`, `CLAUDE.local.md` and ancestor rules. This plugin does not edit or disable those files. The native loader's budget is typically about **64 KiB**; longer or combined rules may be omitted or truncated.
+Workspace selection excludes DSH's home, the library, `~/.agents` and `$DSH_AGENTS_HOME`, including their canonical symlink targets. DSH may additionally load `CLAUDE.md`, `AGENTS.local.md`, `CLAUDE.local.md` and ancestor rules. This plugin does not edit or disable those files. DSH normally applies a configurable **64 KiB** budget separately to its user-global and project chains; longer or combined rules may be omitted or truncated.
 
 - Reads and writes happen on the DSH host, through DSH's owner-authorized connection. The plugin exposes no model tools.
 - It makes no model calls, uploads no third-party telemetry and runs no install-time scripts. **DSH can still place rules in model context and session records**: never store passwords, API keys or project-private information that should not be shared.
