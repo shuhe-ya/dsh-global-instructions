@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-global-instructions",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "license": "MIT",
   "description": "Manage native global instructions and assign a library of AGENTS.md documents to selected DSH workspaces.",
@@ -14,14 +14,16 @@
   },
   "files": ["index.js", "rules.js", "library.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
-      "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-settings-general", "@deepseek-ai/dsh-client-locale"]
+      "inject": ["@deepseek-ai/dsh-client-ui-settings", "@deepseek-ai/dsh-client-locale"]
     }
   }
 }

@@ -4,7 +4,7 @@ import { createLibrary } from './library.js'
 export const inject = ['connection', 'workspaceRegistry']
 const PATH = '/api/local-global-instructions'
 // JSON can expand one input byte into a six-byte escape sequence.
-const BODY_LIMIT = 6 * MAX_BYTES + 512
+const BODY_LIMIT = 6 * MAX_BYTES + 4096
 
 async function parse(request) {
   if (request.method !== 'POST') throw new RulesError('invalid', 405)
@@ -54,6 +54,7 @@ export function rulesRoute(store, library) {
         if (error instanceof RulesError) return reply({ error: error.code }, error.status)
         if (['EACCES', 'EPERM', 'EROFS'].includes(error.code)) return reply({ error: 'permission' }, 403)
         if (['ENOSPC', 'EDQUOT'].includes(error.code)) return reply({ error: 'space' }, 507)
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) return reply({ error: 'unavailable' }, 409)
         return reply({ error: 'storage' }, 500)
       }
     },

@@ -22,7 +22,7 @@ export class RulesError extends Error {
 }
 
 function checkFile(info) {
-  if (!info.isFile() || info.nlink !== 1) throw new RulesError('special', 409)
+  if (!info.isFile() || info.nlink !== 1n) throw new RulesError('special', 409)
   if (info.size > MAX_BYTES) throw new RulesError('large', 413)
 }
 
@@ -45,7 +45,7 @@ export function snapshot(bytes) {
 // The card only needs filesystem metadata. Never open or hash the file here.
 async function inspectFile(file) {
   try {
-    const info = await lstat(file)
+    const info = await lstat(file, { bigint: true })
     checkFile(info)
     return info
   } catch (error) {
@@ -55,11 +55,14 @@ async function inspectFile(file) {
 }
 
 function metadata(info) {
-  return { size: info?.size ?? 0, modifiedAt: info?.mtimeMs ?? null }
+  if (!info) return { size: 0, modifiedAt: null }
+  const sec = info.mtimeNs / 1_000_000_000n
+  const nsec = info.mtimeNs % 1_000_000_000n
+  return { size: Number(info.size), modifiedAt: Number(sec) * 1e3 + Number(nsec) / 1e6 }
 }
 
 function fileStamp(info) {
-  return `${info.dev}:${info.ino}:${info.ctimeMs}:${info.mtimeMs}:${info.size}:${info.mode}:${info.nlink}`
+  return `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}:${info.mode}:${info.nlink}`
 }
 
 export async function readCurrent(file) {
@@ -68,22 +71,24 @@ export async function readCurrent(file) {
   let handle
   try {
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = await handle.stat()
+    const info = await handle.stat({ bigint: true })
     checkFile(info)
     if (before.ino !== info.ino || before.dev !== info.dev) throw new RulesError('changed', 409)
-    const bytes = Buffer.alloc(info.size + 1)
+    const expectedSize = Number(info.size)
+    const bytes = Buffer.alloc(expectedSize + 1)
     let offset = 0
     while (offset < bytes.length) {
       const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
       if (!bytesRead) break
       offset += bytesRead
     }
-    const after = await handle.stat()
-    if (offset !== info.size || fileStamp(info) !== fileStamp(after)) throw new RulesError('changed', 409)
+    const after = await handle.stat({ bigint: true })
+    if (offset !== expectedSize || fileStamp(info) !== fileStamp(after)) throw new RulesError('changed', 409)
     const raw = bytes.subarray(0, offset)
-    return { ...metadata(info), ...snapshot(raw), raw, mode: info.mode & 0o777, stamp: fileStamp(after), identity: `${after.dev}:${after.ino}` }
+    return { ...metadata(info), ...snapshot(raw), raw, mode: Number(info.mode) & 0o777, stamp: fileStamp(after), identity: `${after.dev}:${after.ino}` }
   } catch (error) {
     if (error.code === 'ENOENT') throw new RulesError('changed', 409)
+    if (error.code === 'ELOOP') throw new RulesError('special', 409)
     throw error
   } finally {
     await handle?.close()
@@ -99,7 +104,7 @@ async function changeExisting(file, current, guard, change) {
     || (current.stamp !== undefined && latest.stamp !== current.stamp)) {
     throw new RulesError('changed', 409)
   }
-  const entry = lstatSync(file, { throwIfNoEntry: false })
+  const entry = lstatSync(file, { throwIfNoEntry: false, bigint: true })
   if (!entry || fileStamp(entry) !== latest.stamp) throw new RulesError('changed', 409)
   change()
 }
@@ -122,7 +127,7 @@ export async function writeChecked(file, current, bytes, mode = current.mode, gu
       await handle.writeFile(bytes)
       await handle.chmod(mode)
       await handle.sync()
-      written = await handle.stat()
+      written = await handle.stat({ bigint: true })
     } finally {
       await handle.close()
     }
@@ -135,13 +140,15 @@ export async function writeChecked(file, current, bytes, mode = current.mode, gu
         if (error.code === 'EEXIST') throw new RulesError('changed', 409)
         throw error
       }
+      await unlink(temp).catch(() => {})
+      moved = true
     } else {
       await changeExisting(file, current, check, () => renameSync(temp, file))
       moved = true
     }
     return { ...snapshot(bytes), ...metadata(written) }
   } finally {
-    if (!moved) await unlink(temp)
+    if (!moved) await unlink(temp).catch(() => {})
   }
 }
 
@@ -151,6 +158,11 @@ export function createRulesStore(directory) {
   const file = join(home, 'AGENTS.md')
   const path = home === resolve(homedir(), '.dsh') ? '~/.dsh/AGENTS.md' : file
   let tail = Promise.resolve()
+  function enqueue(work) {
+    const pending = tail.then(work)
+    tail = pending.then(() => undefined, () => undefined)
+    return pending
+  }
 
   function view({ content, revision, bom, crlf, size, modifiedAt }) {
     return { path, content, revision, bom, crlf, size, modifiedAt, maxBytes: MAX_BYTES }
@@ -174,18 +186,14 @@ export function createRulesStore(directory) {
   }
 
   return {
-    async status() {
-      await tail
-      return { path, ...metadata(await inspectFile(file)), maxBytes: MAX_BYTES }
+    status() {
+      return enqueue(async () => ({ path, ...metadata(await inspectFile(file)), maxBytes: MAX_BYTES }))
     },
-    async load() {
-      await tail
-      return view(await readCurrent(file))
+    load() {
+      return enqueue(async () => view(await readCurrent(file)))
     },
     save(input) {
-      const pending = tail.then(() => save(input))
-      tail = pending.then(() => undefined, () => undefined)
-      return pending
+      return enqueue(() => save(input))
     },
   }
 }

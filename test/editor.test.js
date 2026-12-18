@@ -351,6 +351,7 @@ test('a late conflict after closing never requests the body until resume', async
   assert.deepEqual(calls, ['load', 'save'])
   await editor.open()
   assert.deepEqual(calls, ['load', 'save', 'status'])
+  assert.equal(editor.snapshot().error, 'parkedConflict')
   await writeFile(file, 'most recent')
   await editor.beginEdit()
   assert.equal(editor.snapshot().editor.latest.content, 'most recent')

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { MAX_BYTES, readCurrent, removeChecked, rulesHome, RulesError, snapshot, writeChecked } from './rules.js'
@@ -45,13 +45,20 @@ function repository(home) {
     return join(folder, revision + '.md')
   }
   async function checkFolder(create = false) {
-    if (create) await mkdir(folder, { recursive: true, mode: 0o700 })
     let info
     try { info = await lstat(folder) } catch (error) {
-      if (error.code === 'ENOENT' && !create) return false
-      throw error
+      if (error.code !== 'ENOENT') throw error
+      if (!create) return false
+      try { await mkdir(folder, { recursive: true, mode: 0o700 }) } catch (mkError) {
+        if (['EEXIST', 'ENOTDIR'].includes(mkError.code)) throw new RulesError('privateDir', 403)
+        throw mkError
+      }
+      info = await lstat(folder)
     }
-    if (!info.isDirectory() || (info.mode & 0o077) || await realpath(folder) !== folder) throw new RulesError('privateDir', 403)
+    if (info.isSymbolicLink() || !info.isDirectory() || (info.mode & 0o077)) throw new RulesError('privateDir', 403)
+    // Allow $DSH_HOME itself (or an ancestor) to be a symlink, while ensuring
+    // the repository folder is a real directory directly inside it.
+    if (await realpath(folder) !== join(await realpath(home), 'local-global-instructions')) throw new RulesError('privateDir', 403)
     return true
   }
   async function read() {
@@ -69,13 +76,14 @@ function repository(home) {
         || new Set(data.documents.map(d => d.id)).size !== data.documents.length
         || new Set(data.links.map(l => l.workspaceId)).size !== data.links.length) corrupt()
     }
-    return { data, revision: current.revision }
+    return { data, revision: current.revision, mode: current.mode }
   }
   async function persist(state) {
     const bytes = Buffer.from(JSON.stringify(state.data))
     try {
-      const result = await writeChecked(index, { revision: state.revision, mode: 0o600 }, bytes, 0o600)
+      const result = await writeChecked(index, { revision: state.revision, mode: state.mode ?? 0o600 }, bytes, 0o600)
       state.revision = result.revision
+      state.mode = 0o600
     } catch (error) {
       state.persistFailed = true
       throw error
@@ -95,6 +103,22 @@ function repository(home) {
     return path
   }
   const busy = () => { throw new RulesError('busy', 409) }
+  async function readLockOwner() {
+    let handle
+    try {
+      handle = await open(lock, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile() || info.size > 64n) return null
+      const buf = Buffer.alloc(Number(info.size) + 1)
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+      return { identity: `${info.dev}:${info.ino}`, content: buf.subarray(0, bytesRead).toString('utf8') }
+    } catch (error) {
+      if (error.code === 'ENOENT') return { absent: true }
+      return null
+    } finally {
+      await handle?.close()
+    }
+  }
   async function recoverLock() {
     // Serialize stale-lock recovery on the directory, whose identity survives
     // unlinking writing.lock. Never use elapsed time to evict a slow writer.
@@ -109,39 +133,60 @@ function repository(home) {
         child.once('close', resolve)
       })
       if (status !== 0) busy()
-      const owner = await readCurrent(lock)
-      if (owner.revision === null) return
+      const owner = await readLockOwner()
+      if (owner?.absent) return
+      if (!owner) busy()
       if (!/^[1-9]\d{0,9}$/.test(owner.content) || Number(owner.content) > 2147483647) busy()
       let exited = false
       try { process.kill(Number(owner.content), 0) } catch (error) { exited = error.code === 'ESRCH' }
       if (!exited) busy()
       // A live owner may have exited and released its lock during the probe.
-      if ((await readCurrent(lock)).revision !== owner.revision) busy()
-      await unlink(lock)
+      const latest = await readLockOwner()
+      if (latest?.absent) return
+      if (!latest || latest.identity !== owner.identity || latest.content !== owner.content) busy()
+      await unlink(lock).catch(error => { if (error.code !== 'ENOENT') throw error })
     } finally {
       await dir.close()
     }
   }
+  async function claimLock() {
+    const temp = join(folder, `writing.${randomUUID()}.tmp`)
+    const handle = await open(temp, 'wx', 0o600)
+    let held
+    try {
+      await handle.writeFile(String(process.pid))
+      held = await handle.stat({ bigint: true })
+    } catch (error) {
+      await handle.close()
+      await unlink(temp).catch(() => {})
+      throw error
+    }
+    await handle.close()
+    try {
+      await link(temp, lock)
+      return held
+    } finally {
+      await unlink(temp).catch(() => {})
+    }
+  }
   async function exclusive(fn) {
     await checkFolder(true)
-    let handle
-    try { handle = await open(lock, 'wx', 0o600) } catch (error) {
+    let held
+    try { held = await claimLock() } catch (error) {
       if (error.code !== 'EEXIST') throw error
       await recoverLock()
-      try { handle = await open(lock, 'wx', 0o600) } catch (retry) {
+      try { held = await claimLock() } catch (retry) {
         if (retry.code === 'EEXIST') busy()
         throw retry
       }
     }
     try {
-      await handle.writeFile(String(process.pid))
       return await fn()
     } finally {
       try {
-        const held = await handle.stat()
-        const current = await lstat(lock)
+        const current = await lstat(lock, { bigint: true })
         if (held.dev === current.dev && held.ino === current.ino) await unlink(lock)
-      } finally { await handle.close() }
+      } catch {}
     }
   }
   return { read, persist, preserve, load, exclusive, folder }
@@ -162,6 +207,9 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
       try { roots.add(await realpath(path)) } catch (error) {
         if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error
       }
+    }
+    try { roots.add(join(await realpath(home), 'local-global-instructions')) } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error
     }
     return roots
   }
@@ -377,7 +425,18 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
     }
     // The old ID and the replacement ID describe a single, confirmed handoff.
     const transfers = new Set(inspected.map(t => t.sourceId).filter(Boolean))
-    const targets = inspected.filter(t => !transfers.has(t.id))
+    const seenRoots = new Set()
+    const seenInodes = new Set()
+    const targets = inspected.filter(t => !transfers.has(t.id)).map(target => {
+      if (target.link && !target.error) {
+        if (seenRoots.has(target.link.root) || seenInodes.has(target.link.directory)) {
+          return { id: target.id, title: target.title, error: 'moved' }
+        }
+        seenRoots.add(target.link.root)
+        seenInodes.add(target.link.directory)
+      }
+      return target
+    })
     const expires = Date.now() + 10 * 60_000
     const token = randomUUID()
     while (reviews.size >= 12) reviews.delete(reviews.keys().next().value)
@@ -407,7 +466,7 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
     const after = bytes === null ? null : snapshot(bytes).content
     review.compared.add(workspaceId)
     return { before: current.disk.revision === null ? null : current.disk.content, after,
-      formatOnly: after !== null && current.disk.content === after && !matches(target.before, target.after) }
+      formatOnly: current.disk.revision !== null && after !== null && current.disk.content === after && !matches(target.before, target.after) }
   }
   async function distribute(state, change, target) {
     const { id, before, after, link, sourceId } = target
@@ -419,6 +478,9 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
       const dir = await directory(id)
       if (dir.root !== before.root || dir.directory !== before.directory) throw new RulesError('moved', 409)
       if (sourceId && registry.get(sourceId)) stale()
+      if (link && state.data.links.some(l => l.workspaceId !== id && l.workspaceId !== sourceId && (l.root === link.root || l.directory === link.directory))) {
+        throw new RulesError('moved', 409)
+      }
     }
     if (!matches(before, after)) {
       await guard()

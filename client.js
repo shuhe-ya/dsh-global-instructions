@@ -124,7 +124,7 @@ window.__ModuleLoader__.load({
     })
 
     Object.assign(dictionaries.zh, {
-      editDoc: '编辑规则', sharedHint: '将同步到 {count} 个工作区', nameInvalid: '请输入 1 至 80 个字符的名称，不含控制字符。',
+      editDoc: '编辑规则', sharedHint: '将同步到 {count} 个工作区', nameRequired: '请填写规则名称。', nameInvalid: '请输入 1 至 80 个字符的名称，不含控制字符。', fileRead: '无法读取所选本地文件，请重新选择后再试。',
       bytesHint: '规则接近或超过 64 KiB，部分内容可能无法加载。', noWorkspaces: '暂无可选工作区',
       previousMissing: '已失联，取消勾选只会解除关联', reviewBlocked: '请返回处理异常的工作区。',
       pendingApprovals: '还有 {count} 项待确认', compareFirst: '请先对比内容', resultDetail: '查看变更和备份',
@@ -137,7 +137,7 @@ window.__ModuleLoader__.load({
       orphanAllow: '同意仅解除关联记录，工作区文件保持不变', unavailableKeep: '工作区目录缺失或身份已改变：保留关联，暂不同步', unavailableForget: '仅解除不可用工作区的关联，不读取、恢复或移除目录文件',
     })
     Object.assign(dictionaries.en, {
-      editDoc: 'Edit document', sharedHint: 'Syncs to {count} workspaces', nameInvalid: 'Use 1 to 80 characters without control characters.',
+      editDoc: 'Edit document', sharedHint: 'Syncs to {count} workspaces', nameRequired: 'Enter a name for this rule.', nameInvalid: 'Use 1 to 80 characters without control characters.', fileRead: 'Could not read the selected file. Choose the file again and retry.',
       bytesHint: 'Rules near or over 64 KiB may not load in full.', noWorkspaces: 'No workspaces available',
       previousMissing: 'Unregistered. Clearing only forgets this link.', reviewBlocked: 'Go back and resolve the workspace errors.',
       pendingApprovals: 'Awaiting confirmation: {count}', compareFirst: 'Compare first', resultDetail: 'Changes and backups',
@@ -203,6 +203,8 @@ window.__ModuleLoader__.load({
       const listeners = new Set()
       let draft = null
       let active
+      let closedDuringSave = false
+      let unreadError = ''
       let state = {
         mode: 'card', summary: null, preview: null, editor: null, hasDraft: false,
         pending: '', error: '', confirm: '', saved: false,
@@ -219,6 +221,7 @@ window.__ModuleLoader__.load({
       function collapse() {
         // An explicit save may finish after the settings section was closed.
         const saving = state.pending === 'save'
+        if (saving) closedDuringSave = true
         if (!saving) {
           active?.abort()
           active = undefined
@@ -236,7 +239,7 @@ window.__ModuleLoader__.load({
         const latest = file.revision === draft.file.revision ? null : file
         return { file: draft.file, text: draft.text, latest }
       }
-      async function run(action, mode, { base, resume = false } = {}) {
+      async function run(action, mode, { base, resume = false, keepError = '' } = {}) {
         if (state.pending) return
         const controller = new AbortController()
         active = controller
@@ -245,7 +248,7 @@ window.__ModuleLoader__.load({
           if (dirty()) requireCheck()
           else draft = null
         }
-        update({ mode, pending: action, preview: null, confirm: '', error: '', saved: false,
+        update({ mode, pending: action, preview: null, confirm: '', error: keepError, saved: false,
           summary: action === 'status' ? null : state.summary })
         try {
           const payload = action === 'save' ? { action, revision: base.revision, content: draft.text } : { action }
@@ -255,7 +258,10 @@ window.__ModuleLoader__.load({
           } catch (error) {
             if (error.message !== 'changed' || action !== 'save' || controller !== active) throw error
             requireCheck()
-            if (state.mode !== 'edit') return update({ summary: null, error: 'parkedConflict' })
+            if (state.mode !== 'edit') {
+              if (closedDuringSave) unreadError = 'parkedConflict'
+              return update({ summary: null, error: 'parkedConflict' })
+            }
             // The write is complete. This follow-up read can now be cancelled.
             update({ pending: 'load', summary: null })
             const latest = await request({ action: 'load' }, controller.signal)
@@ -273,10 +279,13 @@ window.__ModuleLoader__.load({
         } catch (error) {
           if (controller !== active) return
           const code = error.message === 'changed' ? 'check' : error.message
-          update({ error: Object.hasOwn(dictionaries.en, code) ? code : 'network', summary: null })
+          const shown = Object.hasOwn(dictionaries.en, code) ? code : 'network'
+          if (action === 'save' && closedDuringSave) unreadError = shown
+          update({ error: shown, summary: null })
         } finally {
           clearTimeout(timer)
           if (controller === active) {
+            if (action === 'save') closedDuringSave = false
             active = undefined
             update({ pending: '' })
           }
@@ -286,8 +295,10 @@ window.__ModuleLoader__.load({
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
         snapshot() { return state },
         open() {
+          const keepError = unreadError
+          unreadError = ''
           collapse()
-          return run('status', 'card')
+          return run('status', 'card', { keepError })
         },
         collapse,
         view() {
@@ -328,6 +339,8 @@ window.__ModuleLoader__.load({
           active?.abort()
           active = undefined
           draft = null
+          closedDuringSave = false
+          unreadError = ''
           update({ mode: 'card', preview: null, pending: '', confirm: '' })
         },
       }
@@ -418,13 +431,19 @@ window.__ModuleLoader__.load({
     function formInfo(form, catalog) {
       const size = fileBytes(form.content)
       const name = form.name.trim()
-      const validName = Boolean(name && name.length <= 80 && !/[\x00-\x1f\x7f]/.test(form.name))
+      const invalidChars = /[\x00-\x1f\x7f]/.test(form.name)
+      const validName = Boolean(name && name.length <= 80 && !invalidChars)
       const valid = Boolean(validName && form.content.trim() && size <= 1024 * 1024)
       const stale = Boolean(form.id && form.revision !== catalog?.revision)
       const count = catalog?.documents.find(doc => doc.id === form.id)?.workspaces.length ?? 0
-      const notice = size > 1024 * 1024 ? 'large' : !validName && (form.name || form.content) ? 'nameInvalid'
+      const notice = size > 1024 * 1024 ? 'large'
+        : (invalidChars || name.length > 80) ? 'nameInvalid'
+        : !name && (form.name || form.content) ? 'nameRequired'
         : form.content && !form.content.trim() ? 'blank' : size >= 60 * 1024 ? 'bytesHint' : null
       return { valid, stale, count, notice }
+    }
+    function normalizeName(raw) {
+      return String(raw ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/, '').trim()
     }
     function linkStatus(link) {
       if (link.missing) return 'unregistered'
@@ -439,13 +458,14 @@ window.__ModuleLoader__.load({
       return items.filter(item => item.kind !== 'unchanged' || item.error || item.needsApproval || item.compareRequired || item.changed)
     }
     function canCommit(s) {
-      return Boolean(s.review && !s.pending && !s.error && s.review.items.every(item =>
+      return Boolean(s.review && !s.pending && (!s.error || s.error === 'busy') && s.review.items.every(item =>
         !item.error && (!item.needsApproval || s.approvals.includes(item.id))
           && (!(item.compareRequired ?? (s.review.op === 'delete' || item.needsApproval)) || s.compared.includes(item.id))))
     }
     async function importText(file) {
       if (file.size > 1024 * 1024) throw new Error('large')
-      const buffer = await file.arrayBuffer()
+      let buffer
+      try { buffer = await file.arrayBuffer() } catch { throw new Error('fileRead') }
       let content
       try { content = new TextDecoder('utf-8', { fatal: true }).decode(buffer) } catch { throw new Error('encoding') }
       if (content.includes('\0')) throw new Error('encoding')
@@ -457,6 +477,9 @@ window.__ModuleLoader__.load({
         approvals: [], compared: [], comparison: null, error: '', discard: false }
       let state = { ...reset, catalog: null, result: null, pending: '', hasDraft: false }
       let active, parked
+      let closedDuringCommit = false
+      let unreadResult = null
+      let unreadError = ''
       function update(patch) {
         state = { ...state, ...patch, hasDraft: Boolean(parked) }
         for (const notify of listeners) notify()
@@ -466,17 +489,20 @@ window.__ModuleLoader__.load({
         active = undefined
       }
       function close() {
-        if (state.pending === 'commit') return
+        if (state.pending === 'commit') {
+          closedDuringCommit = true
+          return
+        }
         stop()
         if (state.form?.dirty) parked = state.form
         update({ ...reset, pending: '' })
       }
-      async function run(action, work, finish) {
+      async function run(action, work, finish, { keepResult = null, keepError = '' } = {}) {
         if (state.pending) return
         const controller = new AbortController()
         active = controller
         const timer = setTimeout(() => controller.abort(), action === 'commit' ? 120000 : 30000)
-        update({ pending: action, error: '', result: null })
+        update({ pending: action, error: keepError, result: keepResult })
         try {
           const value = await work(controller.signal)
           if (active === controller) finish(value)
@@ -484,17 +510,20 @@ window.__ModuleLoader__.load({
         } catch (error) {
           if (active !== controller) return
           const code = Object.hasOwn(dictionaries.en, error.message) ? error.message : 'network'
-          update({ error: action === 'commit' && code === 'network' ? 'lost' : code })
+          const shown = action === 'commit' && code === 'network' ? 'lost' : code
+          if (action === 'commit' && closedDuringCommit) unreadError = shown
+          update({ error: shown })
         } finally {
           clearTimeout(timer)
           if (active === controller) {
+            if (action === 'commit') closedDuringCommit = false
             active = undefined
             update({ pending: '' })
           }
         }
       }
-      function send(input, finish) {
-        return run(input.action, signal => post(input, signal), finish)
+      function send(input, finish, options) {
+        return run(input.action, signal => post(input, signal), finish, options)
       }
       function editForm(name, content, id = null, revision = state.catalog?.revision ?? null) {
         update({ ...reset, page: 'edit', form: { id, name, content, originalName: name, originalContent: content,
@@ -517,7 +546,7 @@ window.__ModuleLoader__.load({
           update({ review: { ...review, op: change.op, name: change.name, newDocument: change.op === 'save' && change.id === null }, approvals: [], compared: [], comparison: null, preview: null })
         })
       }
-      function refresh() {
+      function refresh(options) {
         return send({ action: 'catalog' }, catalog => {
           if (!Array.isArray(catalog.documents)) throw new Error('invalid')
           if (!Array.isArray(catalog.workspaces)) throw new Error('olderHost')
@@ -536,13 +565,21 @@ window.__ModuleLoader__.load({
             }
             update({ catalog, doc: doc ?? null, selected, preview: null, review: null, approvals: [], compared: [], comparison: null })
           }
-        })
+        }, options)
       }
       return {
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
         snapshot() { return state },
-        open() { close(); if (!state.pending) return refresh() },
-        close, refresh,
+        open() {
+          const keepResult = unreadResult
+          const keepError = unreadError
+          unreadResult = null
+          unreadError = ''
+          close()
+          if (!state.pending) return refresh({ keepResult, keepError })
+        },
+        close,
+        refresh() { return refresh() },
         dismissResult(result) {
           if (state.result === result && result?.complete) update({ result: null })
         },
@@ -563,19 +600,23 @@ window.__ModuleLoader__.load({
           update({ ...reset, page, result: null })
         },
         empty() {
+          if (state.pending) return
           if (!state.catalog) return update({ error: 'olderHost' })
           if (parked) return update({ error: 'draftBusy' })
           editForm('', '')
         },
         local(file) {
+          if (state.pending) return
           if (!state.catalog) return update({ error: 'olderHost' })
-          if (file && !parked) return run('local', () => importText(file), content => editForm(file.name.replace(/\.md$/i, ''), content))
+          if (file && !parked) return run('local', () => importText(file), content => editForm(normalizeName(file.name.replace(/\.md$/i, '')), content))
         },
         importWorkspace(workspaceId) {
+          if (state.pending) return
           if (!state.catalog) return update({ error: 'olderHost' })
-          if (!parked && !state.form) return send({ action: 'workspace', workspaceId }, doc => editForm(doc.name, doc.content))
+          if (!parked && !state.form) return send({ action: 'workspace', workspaceId }, doc => editForm(normalizeName(doc.name), doc.content))
         },
         read(id, mode) {
+          if (state.pending) return
           if (mode !== 'view' && parked) return update({ error: 'draftBusy' })
           if (mode === 'view' && state.preview?.id === id) return update({ preview: null })
           update({ preview: null })
@@ -601,11 +642,13 @@ window.__ModuleLoader__.load({
           update({ ...reset, page: 'edit', form, result: null })
         },
         discard(confirm) {
+          if (state.pending) return
           if (confirm === undefined) return update({ discard: true })
           if (confirm) parked = null
           update({ discard: false })
         },
         save(asNew = false) {
+          if (state.pending) return
           if (!state.catalog) return update({ error: 'olderHost' })
           const { id, content, revision } = state.form
           let { name } = state.form
@@ -614,6 +657,7 @@ window.__ModuleLoader__.load({
             revision: asNew || !id ? state.catalog.revision : revision })
         },
         assign(doc) {
+          if (state.pending) return
           update({ ...reset, page: 'assign', doc, selected: doc.workspaces.map(w => w.workspaceId), result: null })
         },
         select(ids) {
@@ -633,10 +677,12 @@ window.__ModuleLoader__.load({
           return check({ op: 'assign', id: state.doc.id, workspaceIds: state.selected, revision: state.catalog.revision })
         },
         remove(doc) {
+          if (state.pending) return
           update({ ...reset, page: 'delete', doc, preview: null, result: null })
           return check({ op: 'delete', id: doc.id, revision: state.catalog.revision })
         },
         compare(id) {
+          if (state.pending) return
           if (state.comparison?.id === id) return update({ comparison: null })
           update({ comparison: null })
           return send({ action: 'compare', token: state.review.token, workspaceId: id }, value => {
@@ -658,12 +704,17 @@ window.__ModuleLoader__.load({
             if (!response.catalog || !Array.isArray(response.results)) throw new Error('lost')
             if (form) parked = null
             // Older hosts include the previous rule only in the review.
-            const results = response.results.map(item => item.kind === 'switchRule' && !item.previous
+            const results = response.results.map(item => ['switchRule', 'reconnectSwitch'].includes(item.kind) && !item.previous
               ? { ...item, previous: items.find(row => row.id === item.id)?.previous } : item)
-            update({ ...reset, catalog: response.catalog, result: { op, ...response, results } })
+            const result = { op, ...response, results }
+            if (closedDuringCommit && !response.complete) unreadResult = result
+            update({ ...reset, catalog: response.catalog, result })
           })
         },
-        dispose() { listeners.clear(); stop(); parked = null; update({ ...reset, pending: '', result: null }) },
+        dispose() {
+          listeners.clear(); stop(); parked = null; closedDuringCommit = false; unreadResult = null; unreadError = ''
+          update({ ...reset, pending: '', result: null })
+        },
       }
     }
 
@@ -711,7 +762,7 @@ window.__ModuleLoader__.load({
       .lgi-row { margin-top:14px; flex-wrap:wrap; gap:12px }
       .lgi-inline { justify-content:flex-end; flex-wrap:wrap; gap:8px; margin-left:auto }
       .lgi-page button { display:inline-flex; align-items:center; justify-content:center; padding:6px 12px; gap:6px; font:inherit; font-size:13px; line-height:20px; font-weight:500; color:inherit; border:1px solid var(--dsw-alias-border-l2); border-radius:9px; background:transparent; cursor:pointer; min-height:34px; max-width:100% }
-      .lgi-page button:hover:enabled { background:var(--dsw-alias-bg-layer-1); border-color:var(--dsw-alias-label-secondary) }
+      .lgi-page button:hover:enabled { background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-1)); border-color:var(--dsw-alias-label-secondary) }
       .lgi-page button:focus-visible, .lgi-page summary:focus-visible, .lgi-page .lgi-compare pre:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px }
       .lgi-page button:disabled { opacity:.48; cursor:default }
       .lgi-page .lgi-save, .lgi-page .lgi-save:enabled:hover { color:var(--dsw-alias-bg-base); background:var(--dsw-alias-brand-primary); border:1px solid transparent; min-width:78px; padding-inline:16px }
@@ -752,8 +803,8 @@ window.__ModuleLoader__.load({
       .lgi-assign:hover .lgi-plus { border-color:currentColor }
       .lgi-page .lgi-empty { margin-top:16px; padding:28px 12px; text-align:center; color:var(--dsw-alias-label-secondary); border:1px dashed var(--dsw-alias-border-l2); border-radius:10px }
       .lgi-page .lgi-feedback { position:sticky; top:8px; z-index:1; height:0; display:flex; align-items:flex-start; justify-content:center; pointer-events:none }
-      .lgi-page .lgi-feedback > [role=status] { display:flex; align-items:center; gap:6px; max-width:100%; margin:0; padding:6px 12px; background:var(--dsw-alias-bg-overlay); border:1px solid var(--dsw-alias-border-l2); border-radius:8px }
-      .lgi-page .lgi-dialog { position:fixed; inset:0; padding:0; margin:auto; width:min(480px,calc(100vw - 28px)); max-width:none; max-height:calc(100dvh - 32px); color:inherit; font:inherit; background:var(--dsw-alias-bg-overlay); border:1px solid var(--dsw-alias-border-l2); border-radius:14px; box-shadow:0 6px 20px var(--dsw-alias-bg-mask-2,transparent) }
+      .lgi-page .lgi-feedback > [role=status] { display:flex; align-items:center; gap:6px; max-width:100%; margin:0; padding:6px 12px; background:var(--dsw-alias-bg-layer-2); border:1px solid var(--dsw-alias-border-l2); border-radius:8px }
+      .lgi-page .lgi-dialog { position:fixed; inset:0; padding:0; margin:auto; width:min(480px,calc(100vw - 28px)); max-width:none; max-height:calc(100dvh - 32px); color:inherit; font:inherit; background:var(--dsw-alias-bg-layer-2); border:1px solid var(--dsw-alias-border-l2); border-radius:14px; box-shadow:0 6px 20px var(--dsw-alias-bg-mask-2,transparent) }
       .lgi-dialog::backdrop { background:var(--dsw-alias-bg-mask-1,revert) }
       .lgi-page .lgi-review { width:min(660px,calc(100vw - 28px)) }
       .lgi-sheet { display:flex; flex-direction:column; max-height:min(82dvh,720px); min-width:0 }
@@ -768,7 +819,7 @@ window.__ModuleLoader__.load({
       .lgi-menu::backdrop { background:transparent }
       .lgi-menu-items { display:grid; gap:2px; padding:5px; min-width:128px }
       .lgi-page .lgi-menu-items button { border-color:transparent; border-radius:6px; justify-content:flex-start; font-weight:400; padding:7px 10px }
-      .lgi-page .lgi-menu-items button:hover:enabled, .lgi-pick:hover { background:var(--dsw-alias-bg-layer-1); border-color:transparent }
+      .lgi-page .lgi-menu-items button:hover:enabled, .lgi-pick:hover { background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-1)); border-color:transparent }
       .lgi-page .lgi-pick { padding:10px 8px; font-size:14px; align-items:center }
       .lgi-pick-copy { text-align:start }
       .lgi-pick-copy small { display:block; font-size:12px; margin-top:2px; color:var(--dsw-alias-label-secondary) }
@@ -798,7 +849,7 @@ window.__ModuleLoader__.load({
         .lgi-page .lgi-dialog { overflow:auto; overscroll-behavior:contain }
         .lgi-page .lgi-sheet { max-height:none }
         .lgi-page .lgi-sheet-body, .lgi-page .lgi-dialog-title { max-height:none; overflow:visible }
-        .lgi-page .lgi-sheet-foot { position:sticky; bottom:0; background:var(--dsw-alias-bg-overlay) }
+        .lgi-page .lgi-sheet-foot { position:sticky; bottom:0; background:var(--dsw-alias-bg-layer-2) }
       }
     `
 
@@ -958,6 +1009,8 @@ window.__ModuleLoader__.load({
     function Dialog({ label, anchor, review, dismiss, footer, children }) {
       const ref = React.useRef(null)
       const heading = React.useRef(null)
+      const onDismiss = React.useRef(dismiss)
+      onDismiss.current = dismiss
       const fromBackdrop = React.useRef(false)
       React.useLayoutEffect(() => {
         const dialog = ref.current
@@ -970,21 +1023,32 @@ window.__ModuleLoader__.load({
           dialog.style.left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)) + 'px'
           dialog.style.top = Math.max(8, Math.min(top, window.innerHeight - height - 8)) + 'px'
         }
+        // Stop native Escape/Tab before document-level modal layers (e.g. Settings shell) handle them.
+        function keydown(event) {
+          if (event.key === 'Tab') {
+            event.stopPropagation()
+            return
+          }
+          if (event.key === 'Escape' && !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey) {
+            event.preventDefault()
+            event.stopPropagation()
+            if (!event.repeat) onDismiss.current()
+          }
+        }
         dialog.showModal()
         heading.current?.focus({ preventScroll: true })
         position()
+        dialog.addEventListener('keydown', keydown)
         if (anchor) window.addEventListener('resize', position)
         return () => {
+          dialog.removeEventListener('keydown', keydown)
           if (anchor) window.removeEventListener('resize', position)
           dialog.close()
         }
       }, [anchor])
       return h('dialog', {
         ref, className: 'lgi-dialog' + (anchor ? ' lgi-menu' : review ? ' lgi-review' : ''), 'aria-label': label,
-        onKeyDown(event) {
-          if (event.key === 'Escape' || event.key === 'Tab') event.stopPropagation()
-        },
-        onCancel(event) { event.preventDefault(); event.stopPropagation(); dismiss() },
+        onCancel(event) { event.preventDefault(); event.stopPropagation(); onDismiss.current() },
         onPointerDown(event) { fromBackdrop.current = event.target === event.currentTarget },
         onClick(event) { if (fromBackdrop.current && event.target === event.currentTarget) dismiss() },
       }, anchor ? h('div', { className: 'lgi-menu-items' }, children)
@@ -1066,7 +1130,7 @@ window.__ModuleLoader__.load({
       const pathOf = item => pathById.get(item.id)?.path || item.id
       const issue = code => t(code === 'changed' ? 'external' : code)
       const errorView = () => s.error && h('div', { className: 'lgi-note lgi-failure', role: 'alert' },
-        h('p', null, s.error === 'stale' && s.form ? t('staleDraft') : issue(s.error)),
+        h('p', null, s.error === 'stale' && s.form?.id && !s.review ? t('staleDraft') : issue(s.error)),
         s.catalog && (['stale', 'expired', 'lost'].includes(s.error)
           || (s.page === 'list' && ['network', 'invalid'].includes(s.error))) && button('recheck', manager.refresh))
       const progress = s.pending && h('p', { className: 'lgi-note', role: 'status' },
@@ -1091,7 +1155,7 @@ window.__ModuleLoader__.load({
             titleOf(item) + ' · ' + pathOf(item) + ' · ' + issue(item.error ?? item.kind)))),
           h('details', null, h('summary', null, t('resultDetail')),
             h('ul', null, result.results.map(item => h('li', { key: item.id },
-              titleOf(item) + ' · ' + (item.error ? issue(item.error) : item.kind === 'switchRule' && !item.previous
+              titleOf(item) + ' · ' + (item.error ? issue(item.error) : ['switchRule', 'reconnectSwitch'].includes(item.kind) && !item.previous
                 ? t('switched') : t(item.kind ?? 'done', { name: item.previous ?? '' })),
               item.backup && h(React.Fragment, null, ' · ', t('backup'), ': ', h('code', null, item.backup)))))))
       }
@@ -1192,7 +1256,7 @@ window.__ModuleLoader__.load({
                   if (canSave && !event.nativeEvent.isComposing && !event.repeat) manager.save()
                 }
               } })),
-          notice && h('p', { className: notice === 'bytesHint' ? 'lgi-note' : 'lgi-note lgi-failure', role: 'status' }, t(notice)),
+          notice && h('p', { className: notice === 'bytesHint' || notice === 'nameRequired' ? 'lgi-note' : 'lgi-note lgi-failure', role: 'status' }, t(notice)),
           stale && s.error !== 'stale' && h('p', { className: 'lgi-note', role: 'status' }, t('staleDraft')),
           !modal && errorView(), h('div', { className: 'lgi-row' }, h('div', { className: 'lgi-inline' },
             form.id && button('newCopy', () => manager.save(true), '', !valid), button('next', () => manager.save(), 'lgi-save', !canSave))))

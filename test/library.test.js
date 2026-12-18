@@ -746,3 +746,107 @@ test('dead writer lock is recovered once under contention, live and unknown owne
   assert.equal((await f.catalog()).documents.length, 2)
   await assert.rejects(stat(lock), { code: 'ENOENT' })
 })
+
+test('symlinked DSH_HOME works while symlinked repository directory is rejected', async t => {
+  const dir = await mkdtempDisposable(join(tmpdir(), 'lgi-symlink-home-'))
+  t.after(() => dir.remove())
+  const root = await realpath(dir.path)
+  const realHome = join(root, 'real-home')
+  const linkHome = join(root, 'link-home')
+  const workspaceDir = join(root, 'ws')
+  await mkdir(realHome, { mode: 0o700 })
+  await symlink(realHome, linkHome)
+  await mkdir(workspaceDir)
+  const entries = new Map([['w', { id: 'w', title: 'W', path: workspaceDir }]])
+  const registry = { get: id => entries.get(id), list: () => [...entries.values()] }
+  const library = createLibrary(linkHome, registry)
+
+  const initial = await library({ action: 'catalog' })
+  assert.deepEqual(initial.documents, [])
+  const review = await library({ action: 'review', change: { op: 'save', id: null, revision: initial.revision, name: 'Rule', content: 'body' } })
+  const saved = await library({ action: 'commit', token: review.token, approvals: [] })
+  assert.equal(saved.complete, true)
+  assert.equal(saved.catalog.documents.length, 1)
+  // No temp lock files remain after commit.
+  const entriesAfter = await readdir(join(realHome, 'local-global-instructions'))
+  assert.equal(entriesAfter.some(name => name.startsWith('writing.')), false)
+
+  // A symlinked repository folder itself is still rejected with privateDir (403).
+  const badHome = join(root, 'bad-home')
+  const externalDir = join(root, 'external-repo')
+  await mkdir(badHome, { mode: 0o700 })
+  await mkdir(externalDir, { mode: 0o700 })
+  await symlink(externalDir, join(badHome, 'local-global-instructions'))
+  const badLibrary = createLibrary(badHome, registry)
+  await assert.rejects(badLibrary({ action: 'catalog' }), { code: 'privateDir', status: 403 })
+})
+
+test('catalog.json with non-0600 mode still persists and normalizes mode back to 0600', async t => {
+  const f = await fixture(t)
+  const { catalog } = await f.save('First', 'v1')
+  const indexPath = join(catalog.folder, 'catalog.json')
+  await chmod(indexPath, 0o640)
+  const second = await f.save('Second', 'v2')
+  assert.equal(second.catalog.documents.length, 2)
+  assert.equal((await stat(indexPath)).mode & 0o777, 0o600)
+})
+
+test('hardlinked dead writer lock recovers cleanly instead of failing with special', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t)
+  const { catalog } = await f.save('First', 'v1')
+  const lock = join(catalog.folder, 'writing.lock')
+  const tmp = join(catalog.folder, 'writing.dangling.tmp')
+  const { spawnSync } = await import('node:child_process')
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 3000 })
+  assert.equal(exited.status, 0)
+  await writeFile(tmp, String(exited.pid), { mode: 0o600 })
+  await link(tmp, lock)
+  // writing.lock has nlink === 2; recoverLock should still reclaim it.
+  const next = await f.save('Second', 'v2')
+  assert.equal(next.catalog.documents.length, 2)
+  await assert.rejects(stat(lock), { code: 'ENOENT' })
+})
+
+test('regular file at repository path returns privateDir (403) and missing workspace returns unavailable (409)', async t => {
+  const dir = await mkdtempDisposable(join(tmpdir(), 'lgi-err-map-'))
+  t.after(() => dir.remove())
+  const root = await realpath(dir.path)
+  const home = join(root, 'home')
+  await mkdir(home, { mode: 0o700 })
+  await writeFile(join(home, 'local-global-instructions'), 'not-a-dir', { mode: 0o600 })
+  const entries = new Map([['gone', { id: 'gone', title: 'Gone', path: join(root, 'missing-ws') }]])
+  const registry = { get: id => entries.get(id), list: () => [...entries.values()] }
+  const library = createLibrary(home, registry)
+  const route = rulesRoute(createRulesStore(home), library)
+  const post = body => route.fetch(new Request(`http://localhost${route.path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }))
+  const missingRes = await post({ action: 'workspace', workspaceId: 'gone' })
+  assert.equal(missingRes.status, 409)
+  assert.deepEqual(await missingRes.json(), { error: 'unavailable' })
+  const blockedRes = await post({ action: 'catalog' })
+  assert.equal(blockedRes.status, 403)
+  assert.deepEqual(await blockedRes.json(), { error: 'privateDir' })
+})
+
+test('duplicate directory targets in one assign batch are rejected and formatOnly is false when file is absent', async t => {
+  const f = await fixture(t)
+  // Two workspace IDs pointing at the same physical directory.
+  f.entries.set('a-dup', { id: 'a-dup', title: 'Dup A', path: f.path('a') })
+  await writeFile(f.file('a'), 'same\n')
+  const { id } = await f.save('Shared', 'same\n')
+  const rev = await f.review({ op: 'assign', id, workspaceIds: ['a', 'a-dup'] })
+  assert.equal(rev.items.find(i => i.id === 'a').kind, 'adopt')
+  assert.equal(rev.items.find(i => i.id === 'a-dup').error, 'moved')
+
+  // Restore originally empty file after external deletion -> formatOnly must be false.
+  await writeFile(f.file('b'), '')
+  await f.assign(id, 'b')
+  const { unlink } = await import('node:fs/promises')
+  await unlink(f.file('b'))
+  const unlinkReview = await f.review({ op: 'assign', id, workspaceIds: [] })
+  const cmp = await f.compare(unlinkReview.token, 'b')
+  assert.equal(cmp.before, null)
+  assert.equal(cmp.after, '')
+  assert.equal(cmp.formatOnly, false)
+})

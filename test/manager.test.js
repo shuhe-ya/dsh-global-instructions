@@ -604,3 +604,140 @@ test('native navigation does not load any rule body; transient success never dis
   manager.dismissResult(second)
   assert.equal(manager.snapshot().result, null)
 })
+
+test('Dialog stops native Escape and Tab before document-level modal layers', async () => {
+  const start = source.indexOf('function Dialog(')
+  const end = source.indexOf('function Actions(', start)
+  const dialogSource = source.slice(start, end)
+  const effects = []
+  const listeners = new Map()
+  let shown = false
+  let closed = false
+  const dialogElement = {
+    style: {},
+    showModal() { shown = true },
+    close() { closed = true },
+    getBoundingClientRect() { return { width: 200, height: 100 } },
+    addEventListener(type, fn) { listeners.set(type, fn) },
+    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type) },
+  }
+  let refIndex = 0
+  const refs = [{ current: dialogElement }, { current: { focus() {} } }, { current: null }, { current: false }]
+  const React = {
+    useRef(init) { return refs[refIndex++] ?? { current: init } },
+    useLayoutEffect(fn) { effects.push(fn) },
+    createElement(type, props, ...children) { return { type, props, children } },
+  }
+  const Dialog = runInNewContext(`(function(React, h) { ${dialogSource}; return Dialog })`, {
+    window: { innerWidth: 1024, innerHeight: 768, addEventListener() {}, removeEventListener() {} },
+  })(React, React.createElement)
+
+  let dismissed = 0
+  const vnode = Dialog({ label: 'Test', dismiss: () => { dismissed++ }, footer: null, children: null })
+  assert.equal(vnode.type, 'dialog')
+  assert.equal(vnode.props.onKeyDown, undefined)
+  assert.equal(effects.length, 1)
+  const cleanup = effects[0]()
+  assert.equal(shown, true)
+  const keydown = listeners.get('keydown')
+  assert.equal(typeof keydown, 'function')
+
+  const makeEvent = (key, extra = {}) => ({
+    key, isComposing: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false,
+    defaultPrevented: false, propagationStopped: false,
+    preventDefault() { this.defaultPrevented = true },
+    stopPropagation() { this.propagationStopped = true },
+    ...extra,
+  })
+
+  // Escape stops native propagation, prevents default, and dismisses the inner dialog.
+  const esc = makeEvent('Escape')
+  keydown(esc)
+  assert.equal(esc.defaultPrevented, true)
+  assert.equal(esc.propagationStopped, true)
+  assert.equal(dismissed, 1)
+
+  // IME composing Escape is ignored.
+  const composing = makeEvent('Escape', { isComposing: true })
+  keydown(composing)
+  assert.equal(composing.defaultPrevented, false)
+  assert.equal(composing.propagationStopped, false)
+  assert.equal(dismissed, 1)
+
+  // Tab stops propagation to outer modal layers without preventing native dialog focus traversal.
+  const tab = makeEvent('Tab')
+  keydown(tab)
+  assert.equal(tab.defaultPrevented, false)
+  assert.equal(tab.propagationStopped, true)
+  assert.equal(dismissed, 1)
+
+  cleanup()
+  assert.equal(closed, true)
+  assert.equal(listeners.has('keydown'), false)
+})
+
+test('busy commit error stays retryable, unread partial failure survives reopen, and name/import notices behave cleanly', async t => {
+  const f = await setup(t)
+  await f.manager.open()
+  f.manager.empty()
+  // Missing name while content is present gives gentle nameRequired, not nameInvalid.
+  f.manager.type({ content: 'hello' })
+  assert.equal(client.formInfo(f.manager.snapshot().form).notice, 'nameRequired')
+  f.manager.type({ name: 'bad\tname' })
+  assert.equal(client.formInfo(f.manager.snapshot().form).notice, 'nameInvalid')
+  f.manager.type({ name: 'RetryRule' })
+  await f.manager.save()
+  assert.equal(client.canCommit(f.manager.snapshot()), true)
+  // Simulate a live writer lock so backend genuinely returns 409 busy without consuming the token.
+  const repoDir = join(f.home, 'local-global-instructions')
+  const lockPath = join(repoDir, 'writing.lock')
+  await mkdir(repoDir, { recursive: true, mode: 0o700 })
+  await writeFile(lockPath, String(process.pid), { mode: 0o600 })
+  await f.manager.commit()
+  assert.equal(f.manager.snapshot().error, 'busy')
+  assert.equal(client.canCommit(f.manager.snapshot()), true)
+  // Release the lock and retry without re-reviewing.
+  const { unlink } = await import('node:fs/promises')
+  await unlink(lockPath)
+  await f.manager.commit()
+  assert.equal(f.manager.snapshot().catalog.documents.length, 1)
+
+  // Local file read failure maps to fileRead, not network; imported long/tabbed names are normalized.
+  const brokenFile = { name: 'broken.md', size: 10, arrayBuffer: () => Promise.reject(new Error('NotReadableError')) }
+  await f.manager.local(brokenFile)
+  assert.equal(f.manager.snapshot().error, 'fileRead')
+  const messyFile = new File(['body'], '  hello\tworld\n' + 'x'.repeat(90) + '.md')
+  await f.manager.local(messyFile)
+  assert.equal(f.manager.snapshot().form.name.length <= 80, true)
+  assert.equal(/[\x00-\x1f\x7f]/.test(f.manager.snapshot().form.name), false)
+
+  // Partial failure finishing while closed is preserved across reopen.
+  let releaseCommit
+  const commitReached = Promise.withResolvers()
+  const delayed = await setup(t, async (payload, response) => {
+    if (payload.action === 'commit' && payload.approvals !== undefined && releaseCommit) {
+      commitReached.resolve()
+      await releaseCommit.promise
+    }
+    return response
+  })
+  await delayed.manager.open()
+  delayed.manager.empty()
+  delayed.manager.type({ name: 'Doc', content: 'v1' })
+  await delayed.manager.save()
+  await delayed.manager.commit()
+  const doc = delayed.manager.snapshot().catalog.documents[0]
+  delayed.manager.assign(doc)
+  delayed.manager.select(['a', 'b'])
+  await delayed.manager.sync()
+  // Mutate workspace a on disk after review so commit partially fails.
+  await writeFile(delayed.disk('a'), 'external-change')
+  releaseCommit = Promise.withResolvers()
+  const pendingCommit = delayed.manager.commit()
+  await commitReached.promise
+  delayed.manager.close()
+  releaseCommit.resolve()
+  await pendingCommit
+  await delayed.manager.open()
+  assert.equal(delayed.manager.snapshot().result?.complete, false)
+})
