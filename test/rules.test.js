@@ -64,9 +64,10 @@ test('loading is read-only; first save, reopen, change and clear preserve exact 
   assert.equal(await readFile(file, 'utf8'), content)
   assert.equal((await stat(file)).mode & 0o777, 0o600)
   const cleared = await store.save({ revision: saved.revision, content: '' })
-  assert.notEqual(cleared.revision, null)
-  assert.equal((await stat(file)).size, 0)
-  assert.deepEqual(await readdir(home), ['AGENTS.md'])
+  assert.equal(cleared.revision, null)
+  assert.equal(cleared.size, 0)
+  await assert.rejects(stat(file), { code: 'ENOENT' })
+  assert.deepEqual(await readdir(home), [])
 })
 
 test('preserves permission bits, CRLF and UTF-8 BOM on replacement', async t => {
@@ -310,4 +311,26 @@ test('native DSH loads global rules in two isolated workspaces without mixing pr
   assert.equal(await readFile(join(first, 'AGENTS.md'), 'utf8'), 'LOCAL_ONLY_A')
   assert.equal(await readFile(join(shared, 'AGENTS.md'), 'utf8'), 'SHARED_HELPER')
   assert.deepEqual(await readdir(second), [])
+
+  // Clearing removes the native global file completely so DSH does not inject an empty header.
+  const current = await store.load()
+  await store.save({ revision: current.revision, content: '' })
+  const afterClear = await load(second)
+  assert.match(afterClear.text, /SHARED_HELPER/)
+  assert.doesNotMatch(afterClear.text, /\$DSH_HOME\/AGENTS\.md/)
+})
+
+test('clearing native global rules rejects concurrent external edits without deleting them', async t => {
+  const { store, file } = await fixture(t)
+  const saved = await store.save({ revision: null, content: 'before' })
+  await writeFile(file, 'external')
+  await assert.rejects(store.save({ revision: saved.revision, content: '' }), { code: 'changed' })
+  assert.equal(await readFile(file, 'utf8'), 'external')
+
+  // Whitespace-only save also removes the native global file cleanly.
+  const latest = await store.load()
+  const removed = await store.save({ revision: latest.revision, content: '   \n\t ' })
+  assert.equal(removed.revision, null)
+  assert.equal(removed.size, 0)
+  await assert.rejects(stat(file), { code: 'ENOENT' })
 })

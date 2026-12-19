@@ -1,12 +1,19 @@
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { MAX_BYTES, readCurrent, removeChecked, rulesHome, RulesError, snapshot, writeChecked } from './rules.js'
 
 const hash = /^[a-f0-9]{64}$/
+const BUDGET_BYTES = 65536
+const PROBE_SESSIONS = 3
+const PROBE_HEAD = 40
+const PROBE_CHUNK = 500
+const PROBE_MAX_EVENTS = 2000
+const PROBE_BUDGET_MS = 1500
+const MTIME_TOLERANCE_MS = 1000
 const invalid = () => { throw new RulesError('invalid') }
 const stale = () => { throw new RulesError('stale', 409) }
 const corrupt = () => { throw new RulesError('damaged', 409) }
@@ -194,9 +201,10 @@ function repository(home) {
 
 // Only the live registry supplies paths. Never use a client path, a stored
 // title, or an old association as authority to open a workspace directory.
-export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENTS_HOME) {
+export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENTS_HOME, getPersistence = undefined) {
   home = resolve(home)
   const repo = repository(home)
+  const persistence = () => (typeof getPersistence === 'function' ? getPersistence() : getPersistence)
   const reviews = new Map()
   const reserved = new Set([home, repo.folder, resolve(homedir(), '.agents')])
   if (agentsHome?.trim()) reserved.add(rulesHome(agentsHome))
@@ -289,13 +297,27 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
     // Only inspect registered links, never arbitrary picker candidates. Report
     // current disk state without persisting warnings or returning file bodies.
     const issues = new Map()
+    const health = new Map()
     const roots = await protectedRoots()
+    const store = persistence()
+    const archived = Array.isArray(registry?.archivedSessionIds) ? new Set(registry.archivedSessionIds) : null
+    const deadline = Date.now() + PROBE_BUDGET_MS
     for (const link of data.links) {
       const id = link.workspaceId
-      if (!registry.get(id)) continue
+      const workspace = registry.get(id)
+      if (!workspace) continue
       try {
         const current = await inspect(id, link, roots)
         if (!matches(current, link.applied)) issues.set(id, 'changed')
+        else {
+          const git = await hasGitMarker(current.root)
+          const loadState = Date.now() < deadline ? await probeWorkspaceLoad(workspace, store, current, archived, deadline) : null
+          const meta = {}
+          if (loadState) meta.loadState = loadState
+          if (current.disk.size > BUDGET_BYTES) meta.oversizedBudget = true
+          if (git === false) meta.noGit = true
+          if (Object.keys(meta).length) health.set(id, meta)
+        }
       } catch (error) {
         if (!(error instanceof RulesError || error.syscall)) throw error
         issues.set(id, fileError(error))
@@ -311,6 +333,7 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
           outdated: l.applied.revision !== hash || Boolean(l.interrupted) || issues.has(l.workspaceId),
           missing: !registry.get(l.workspaceId), issue: issues.get(l.workspaceId),
           ...(l.interrupted && { interrupted: true }),
+          ...(l.applied.revision === hash && !l.interrupted && !issues.has(l.workspaceId) ? health.get(l.workspaceId) : null),
         })),
       })),
     }
@@ -602,4 +625,212 @@ export function createLibrary(home, registry, agentsHome = process.env.DSH_AGENT
     if (action === 'commit' && exact(input, ['action', 'token', 'approvals'])) return commit(input.token, input.approvals)
     invalid()
   }
+}
+function instructionSha1(raw) {
+  const body = raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf
+    ? raw.subarray(3)
+    : raw
+  return createHash('sha1').update(body).digest('hex')
+}
+
+function epochMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+async function hasGitMarker(root) {
+  let current = resolve(root)
+  for (;;) {
+    try {
+      await stat(join(current, '.git'))
+      return true
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error.code)) return null
+    }
+    const parent = dirname(current)
+    if (parent === current) return false
+    current = parent
+  }
+}
+
+async function probeEventCount(handle, from, signal) {
+  const { events: atBoundary } = await handle.read(from, 1, signal ? { signal } : undefined)
+  if (!atBoundary.length) return from
+  let low = from
+  let step = PROBE_CHUNK
+  let high = null
+  for (let i = 0; i < 20; i++) {
+    const next = low + step
+    const { events } = await handle.read(next, 1, signal ? { signal } : undefined)
+    if (!events.length) { high = next; break }
+    low = next
+    step *= 2
+  }
+  if (high === null) return null
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2)
+    const { events } = await handle.read(mid, 1, signal ? { signal } : undefined)
+    if (!events.length) high = mid
+    else low = mid
+  }
+  return high
+}
+
+async function targetScopeFor(root, cwd, baselineIdentity) {
+  let canonicalCwd = cwd
+  if (typeof cwd === 'string' && isAbsolute(cwd)) {
+    try { canonicalCwd = await realpath(cwd) } catch {}
+  }
+  let projectRoot = canonicalCwd || root
+  if (typeof baselineIdentity === 'string') {
+    try {
+      const parsed = JSON.parse(baselineIdentity)
+      if (typeof parsed?.projectRoot === 'string' && typeof canonicalCwd === 'string') {
+        projectRoot = resolve(canonicalCwd, parsed.projectRoot)
+      }
+    } catch {}
+  }
+  const canonicalRoot = resolve(root)
+  const targetFile = join(canonicalRoot, 'AGENTS.md')
+  return change => {
+    if (!change || typeof change.path !== 'string') return false
+    if (change.scope === '.\u0000AGENTS.md' && resolve(projectRoot) === canonicalRoot) return true
+    if (change.path.startsWith('~/') || change.path.startsWith('$') || isAbsolute(change.path)) return false
+    const clean = change.path.replace(/^\\+/, '')
+    return resolve(projectRoot, clean) === targetFile
+  }
+}
+
+// Read-only probe against DSH's session persistence to verify whether a recent
+// non-empty session in this workspace actually loaded the current AGENTS.md.
+async function probeWorkspaceLoad(workspace, persistence, current, archived, deadline) {
+  if (!persistence || typeof persistence.open !== 'function') return null
+  const allIds = Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []
+  const ids = (archived ? allIds.filter(id => !archived.has(id)) : allIds).slice(0, PROBE_SESSIONS)
+  if (!ids.length) return 'noSession'
+  const expectedSha1 = current.disk.raw ? instructionSha1(current.disk.raw) : null
+  if (!expectedSha1) return null
+  const modifiedAt = current.disk.modifiedAt
+  let sawEmpty = false
+  for (const id of ids) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return null
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), remaining)
+    const signal = controller.signal
+    const readOpts = { signal }
+    let handle
+    try {
+      let knownTotal = null
+      if (typeof persistence.stat === 'function') {
+        try {
+          const info = await persistence.stat(id, readOpts)
+          if (info && Number.isSafeInteger(info.eventCount) && info.eventCount >= 0) knownTotal = info.eventCount
+        } catch {}
+      }
+      handle = await persistence.open(id, 'read', readOpts)
+      const header = handle.header
+      const createdAt = epochMs(header?.createdAt)
+      const { events: head } = await handle.read(0, PROBE_HEAD, readOpts)
+      let baselineIdentity = null
+      let sawInstructions = false
+      let hasActivity = false
+      for (const ev of head) {
+        if (ev?.type === 'user/message' && ev.data?.source?.kind === 'agent-instructions') {
+          sawInstructions = true
+          if (typeof ev.data.source.baselineIdentity === 'string') baselineIdentity = ev.data.source.baselineIdentity
+        }
+        if (ev?.type === 'request/header' || ev?.type === 'assistant/attempt' || ev?.type === 'assistant/message'
+          || (ev?.type === 'user/message' && ev.data?.source?.kind === 'user')) hasActivity = true
+      }
+      const total = knownTotal !== null
+        ? knownTotal
+        : (head.length < PROBE_HEAD ? head.length : await probeEventCount(handle, PROBE_HEAD, signal))
+      if (!sawInstructions && !hasActivity && (total === null || total <= head.length)) {
+        sawEmpty = true
+        continue
+      }
+      const tailChunks = []
+      let complete = false
+      let sawTailActivity = false
+      let matchedTail = false
+      if (total !== null && total > PROBE_HEAD) {
+        let end = total
+        let scanned = 0
+        while (end > PROBE_HEAD && scanned < PROBE_MAX_EVENTS) {
+          const start = Math.max(PROBE_HEAD, end - PROBE_CHUNK)
+          const { events } = await handle.read(start, end - start, readOpts)
+          tailChunks.push(events)
+          scanned += events.length
+          end = start
+          for (let i = events.length - 1; i >= 0; i--) {
+            const ev = events[i]
+            if (ev?.type === 'request/header' || ev?.type === 'assistant/attempt' || ev?.type === 'assistant/message'
+              || (ev?.type === 'user/message' && ev.data?.source?.kind === 'user')) sawTailActivity = true
+            if (ev?.type === 'user/message' && ev.data?.source?.kind === 'agent-instructions') {
+              sawInstructions = true
+              if (typeof ev.data.source.baselineIdentity === 'string' && !baselineIdentity) {
+                baselineIdentity = ev.data.source.baselineIdentity
+              }
+              if (!matchedTail && Array.isArray(ev.data.source.changes)
+                && ev.data.source.changes.some(c => typeof c?.path === 'string' && /(?:^|[/\\])AGENTS\.md$/.test(c.path)
+                  && !c.path.startsWith('~/') && !c.path.startsWith('$'))) {
+                matchedTail = true
+              }
+            }
+          }
+          if (matchedTail && baselineIdentity) break
+        }
+        complete = end <= PROBE_HEAD
+      } else if (total !== null) {
+        complete = true
+      }
+      if (!sawInstructions && !hasActivity && !sawTailActivity && complete) {
+        sawEmpty = true
+        continue
+      }
+      const matchesTarget = await targetScopeFor(current.root, header?.cwd, baselineIdentity)
+      const findIn = events => {
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]
+          if (ev?.type !== 'user/message' || ev.data?.source?.kind !== 'agent-instructions') continue
+          const list = Array.isArray(ev.data.source.changes) ? ev.data.source.changes : []
+          for (let j = list.length - 1; j >= 0; j--) {
+            if (matchesTarget(list[j])) return list[j]
+          }
+        }
+        return null
+      }
+      let latest = null
+      for (const chunk of tailChunks) {
+        latest = findIn(chunk)
+        if (latest) break
+      }
+      if (!latest) {
+        const untouched = typeof createdAt === 'number' && typeof modifiedAt === 'number'
+          && modifiedAt < createdAt - MTIME_TOLERANCE_MS
+        if (!complete && !untouched) return null
+        latest = findIn(head)
+      }
+      if (!latest) {
+        if (typeof createdAt === 'number' && typeof modifiedAt === 'number' && modifiedAt >= createdAt - MTIME_TOLERANCE_MS) {
+          return 'stale'
+        }
+        if (!sawInstructions && !hasActivity) { sawEmpty = true; continue }
+        return 'notLoaded'
+      }
+      if (latest.action === 'remove') return 'stale'
+      return latest.digest === expectedSha1 ? 'loaded' : 'stale'
+    } catch {
+      continue
+    } finally {
+      clearTimeout(timer)
+      if (handle) { try { await handle.close() } catch {} }
+    }
+  }
+  return sawEmpty ? 'noSession' : null
 }

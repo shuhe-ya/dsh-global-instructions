@@ -28,7 +28,7 @@ The manifest declares `engines.dsh: ^0.3.0-rc.4`; other DSH versions and operati
 Download the versioned `.tgz` from [GitHub Releases](https://github.com/shuhe-ya/dsh-global-instructions/releases) to the **machine running DSH**, not just the computer running your browser. Releases include a SHA-256 checksum.
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/local-dsh-global-instructions-0.3.3.tgz
+dsh plugin --profile web add /absolute/path/to/local-dsh-global-instructions-0.3.4.tgz
 ```
 
 Replace `web` with your profile name and the path with the archive's absolute path. Confirm that the plugin is enabled in DSH's plugin manager and follow any refresh or restart instructions. Do not start a replacement Web server.
@@ -97,7 +97,7 @@ An oversized workspace file is skipped without establishing or switching its lin
 | Folder unavailable / unregistered | Repair the registration or directory, or explicitly forget only the association |
 | Unsafe document directory | Check that the library is a real, owner-only directory, not a symlink |
 
-There is no background file watcher. Opening the library, choosing **⋯ → Refresh status**, or committing rechecks link status. The list does not return document bodies; viewing or editing loads them.
+There is no background file watcher. Opening the library, choosing **⋯ → Refresh status**, or committing rechecks link status. The list does not return document bodies; viewing or editing loads them. When session persistence is available on the host, linked workspace chips also perform a read-only check of recent sessions to surface **Loaded**, **Pending next message**, **Not loaded** (for example when using presets such as `chat`/`minimal` without instruction loading), **Over 64 KiB**, and **No `.git`** (subdirectories without `.git` do not walk up to the root `AGENTS.md`). Unassigned cards indicate that AI will not read them until assigned.
 
 ## Unlinking, restoration and backups
 
@@ -123,7 +123,7 @@ A failure before workspace-file publication does not establish a link. Cleanup f
 
 ## Native global rules, privacy and uninstalling
 
-Open **⋯ → Native global rules** to edit the separate global file. Unlinking library documents does not turn it off. If it changes during editing, compare the latest text and merge manually; this separate editor does not use the library's backup/restore workflow.
+Open **⋯ → Native global rules** to edit the separate global file. Saving empty or whitespace-only content removes this file (`~/.dsh/AGENTS.md` by default) instead of leaving a zero-byte placeholder. Unlinking library documents does not turn it off. If it changes during editing, compare the latest text and merge manually; this separate editor does not use the library's backup/restore workflow.
 
 Workspace selection excludes DSH's home, the library, `~/.agents` and `$DSH_AGENTS_HOME`, including their canonical symlink targets. DSH may additionally load `CLAUDE.md`, `AGENTS.local.md`, `CLAUDE.local.md` and ancestor rules. This plugin does not edit or disable those files. DSH normally applies a configurable **64 KiB** budget separately to its user-global and project chains; longer or combined rules may be omitted or truncated.
 

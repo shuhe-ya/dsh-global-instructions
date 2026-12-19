@@ -10,7 +10,7 @@ import { createRulesStore, MAX_BYTES } from '../rules.js'
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 const controller = source.slice(source.indexOf('const dictionaries ='), source.indexOf('const css ='))
-const client = runInNewContext(`${controller}\n({ dictionaries, createManager, workspaceItems, canCommit, workspaceChoices, formInfo, reviewItems, linkStatus })`, {
+const client = runInNewContext(`${controller}\n({ dictionaries, createManager, workspaceItems, canCommit, workspaceChoices, formInfo, reviewItems, linkStatus, linkHealth })`, {
   TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout,
 })
 
@@ -740,4 +740,16 @@ test('busy commit error stays retryable, unread partial failure survives reopen,
   await pendingCommit
   await delayed.manager.open()
   assert.equal(delayed.manager.snapshot().result?.complete, false)
+})
+
+test('linkHealth distinguishes loaded, notLoaded, stale, oversizedBudget and noGit without masking disk errors', () => {
+  const health = link => structuredClone(client.linkHealth(link))
+  assert.deepEqual(health({ loadState: 'loaded' }), { tags: ['loadLoaded'], warning: false, loaded: true, notes: [] })
+  assert.deepEqual(health({ loadState: 'loaded', noGit: true }), { tags: ['loadLoaded'], warning: false, loaded: true, notes: ['loadNoGitTip'] })
+  assert.deepEqual(health({ loadState: 'notLoaded', noGit: true }), { tags: ['loadNotLoaded', 'loadNoGit'], warning: true, loaded: false, notes: ['loadNotLoadedTip', 'loadNoGitTip'] })
+  assert.deepEqual(health({ loadState: 'loaded', oversizedBudget: true }), { tags: ['loadLoaded', 'loadOverBudget'], warning: true, loaded: false, notes: ['loadOverBudgetTip'] })
+  assert.deepEqual(health({ loadState: 'stale' }), { tags: ['loadStale'], warning: false, loaded: false, notes: ['loadStaleTip'] })
+  assert.deepEqual(health({ loadState: 'noSession' }), { tags: [], warning: false, loaded: false, notes: ['loadNoSessionTip'] })
+  // Disk issues take precedence over health hints.
+  assert.deepEqual(health({ issue: 'changed', loadState: 'loaded', oversizedBudget: true }), { tags: [], warning: false, loaded: false, notes: [] })
 })

@@ -200,7 +200,7 @@ async function changeExisting(file, current, guard, change) {
   change()
 }
 
-export function removeChecked(file, current, guard) {
+export function removeChecked(file, current, guard = async () => {}) {
   return changeExisting(file, current, guard, () => unlinkSync(file))
 }
 
@@ -296,8 +296,14 @@ export function createRulesStore(directory) {
     const current = await readCurrent(file)
     if (current.revision !== revision) throw new RulesError('changed', 409)
     const normalized = content.replace(/\r\n?/g, '\n')
-    if (normalized === current.content) return view(current)
+    const clearing = !normalized.trim()
+    if (normalized === current.content && !(clearing && current.revision !== null)) return view(current)
     if (!(current.mode & 0o200)) throw new RulesError('permission', 403)
+    if (clearing) {
+      if (current.revision === null) return view(current)
+      await removeChecked(file, current)
+      return view({ content: '', revision: null, bom: false, crlf: false, size: 0, modifiedAt: null })
+    }
     const bytes = Buffer.from((current.bom ? '\uFEFF' : '') + (current.crlf ? normalized.replaceAll('\n', '\r\n') : normalized))
     if (bytes.length > MAX_BYTES) throw new RulesError('large', 413)
 

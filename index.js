@@ -63,7 +63,8 @@ export function rulesRoute(store, library) {
 
 export function apply(ctx) {
   const home = rulesHome()
-  const route = rulesRoute(createRulesStore(home), createLibrary(home, ctx.workspaceRegistry))
+  const persistence = () => ctx.get?.('sessionPersistence')
+  const route = rulesRoute(createRulesStore(home), createLibrary(home, ctx.workspaceRegistry, undefined, persistence))
   // Interactive owner-only channel: no model tool or context hook.
   ctx.effect(() => ctx.connection.fetch.register(route), 'Global rules editor')
 }

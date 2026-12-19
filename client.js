@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
         parkedConflict: '文件已在别处修改，草稿尚未保存。请点「继续编辑」核对最新内容。',
         replace: '用草稿覆盖…', confirmReplace: '用上方的草稿覆盖最新文件？未合并的修改将丢失。', overwrite: '确认覆盖',
         discard: '放弃修改', cancel: '取消', confirmDiscard: '放弃草稿并重新读取文件？',
-        confirmClear: '保存后将清空这份全局规则，所有工作区都会受到影响。', clear: '确认清空',
+        confirmClear: '保存后将清空并移除这份全局规则文件，所有工作区都会受到影响。', clear: '确认清空',
         warning: '全局规则接近或超过 64 KiB，部分内容可能无法加载。',
         changed: '文件已在别处修改。请对照下方的最新内容，在上方手动合并需要保留的规则。',
         disk: '文件最新内容', empty: '文件内容为空', missing: '文件已被移除',
@@ -51,7 +51,7 @@ window.__ModuleLoader__.load({
         parkedConflict: 'The file changed and the draft was not saved. Choose Resume draft to compare the latest version.',
         replace: 'Replace with draft…', confirmReplace: 'Replace the latest file with your draft? Any unmerged changes will be lost.', overwrite: 'Confirm replacement',
         discard: 'Discard changes', cancel: 'Cancel', confirmDiscard: 'Discard your draft and reload the file?',
-        confirmClear: 'Saving will clear these rules for all workspaces.', clear: 'Clear rules',
+        confirmClear: 'Saving will clear and remove this global rules file for all workspaces.', clear: 'Clear rules',
         warning: 'Global rules near or over 64 KiB may not load in full.',
         changed: 'The file changed elsewhere. Compare the latest text below with your draft above and merge any changes you want to keep.',
         disk: 'Latest file contents', empty: 'The file is empty', missing: 'The file was removed',
@@ -71,7 +71,7 @@ window.__ModuleLoader__.load({
       add: '添加规则', blankDoc: '新建规则', importFile: '导入文件', importWorkspace: '从工作区导入',
       noDocuments: '还没有规则', name: '规则名称', copy: '复制', remove: '删除', more: '更多操作',
       assign: '适用工作区', selectAll: '全选', deselectAll: '取消全选',
-      unassigned: '未选择', assignedTo: '正在使用「{name}」', outOfDate: '待同步', checkLink: '待核对', unregistered: '已失联',
+      unassigned: '未分配工作区（AI 暂不读取）', assignedTo: '正在使用「{name}」', outOfDate: '待同步', checkLink: '待核对', unregistered: '已失联',
       linkChanged: '外部已修改', linkUnavailable: '目录不可用', linkUnreadable: '文件无法读取', switched: '已切换规则',
       linkLarge: '文件超限', largeKeep: '文件超过 1 MiB，保留关联，本次不同步', largeForget: '文件超过 1 MiB，仅解除关联，不恢复或移除文件',
       largeSkip: '文件超过 1 MiB，跳过此工作区，保留当前状态',
@@ -99,7 +99,7 @@ window.__ModuleLoader__.load({
       add: 'Add rules', blankDoc: 'New document', importFile: 'Import file', importWorkspace: 'Import from workspace',
       noDocuments: 'No rules yet', name: 'Document name', copy: 'Copy', remove: 'Delete', more: 'More actions',
       assign: 'Workspaces', selectAll: 'Select all', deselectAll: 'Clear selection',
-      unassigned: 'None selected', assignedTo: 'Using “{name}”', outOfDate: 'Sync needed', checkLink: 'Review needed', unregistered: 'Unregistered',
+      unassigned: 'Not assigned (not read by AI)', assignedTo: 'Using “{name}”', outOfDate: 'Sync needed', checkLink: 'Review needed', unregistered: 'Unregistered',
       linkChanged: 'Changed externally', linkUnavailable: 'Folder unavailable', linkUnreadable: 'Cannot read file', switched: 'Rule switched',
       linkLarge: 'File too large', largeKeep: 'File exceeds 1 MiB. Keep the link and skip this sync.', largeForget: 'File exceeds 1 MiB. Unlink only, without restoring or removing the file.',
       largeSkip: 'File exceeds 1 MiB. Skip this workspace without changing its association.',
@@ -135,6 +135,12 @@ window.__ModuleLoader__.load({
       confirmDraft: '确认放弃', next: '查看变更',
       applied: '同步完成', waiting: '正在核对…',
       orphanAllow: '同意仅解除关联记录，工作区文件保持不变', unavailableKeep: '工作区目录缺失或身份已改变：保留关联，暂不同步', unavailableForget: '仅解除不可用工作区的关联，不读取、恢复或移除目录文件',
+      loadLoaded: '已读取', loadNotLoaded: '最近会话未加载', loadStale: '待新消息读取', loadOverBudget: '超 64 KiB', loadNoGit: '无 .git',
+      loadNotLoadedTip: '该工作区最近的会话未加载原生规则，可能是使用了 chat/minimal 等未启用规则加载器的预设，或在无 .git 目录的子目录中开启了会话。',
+      loadStaleTip: '规则文件在最近一次会话加载后有更新，下一条消息或新开会话时会读取最新版本。',
+      loadNoSessionTip: '该工作区尚无已发送消息的会话，新开会话即可读取。',
+      loadOverBudgetTip: '文件超过 DSH 默认 64 KiB 原生加载预算，末尾部分可能被截断。',
+      loadNoGitTip: '目录中没有 .git 标记：在根目录开启会话可读到规则，但在子目录开启会话时 DSH 不会向上读取根目录 AGENTS.md。',
     })
     Object.assign(dictionaries.en, {
       editDoc: 'Edit document', sharedHint: 'Syncs to {count} workspaces', nameRequired: 'Enter a name for this rule.', nameInvalid: 'Use 1 to 80 characters without control characters.', fileRead: 'Could not read the selected file. Choose the file again and retry.',
@@ -148,6 +154,12 @@ window.__ModuleLoader__.load({
       confirmDraft: 'Confirm discard', next: 'Review changes',
       applied: 'Sync complete', waiting: 'Checking…',
       orphanAllow: 'Forget the association only; leave workspace files unchanged', unavailableKeep: 'Directory missing or replaced: retain the link without syncing', unavailableForget: 'Forget this unavailable association only, without reading, restoring or removing workspace files',
+      loadLoaded: 'Loaded', loadNotLoaded: 'Not loaded', loadStale: 'Pending next message', loadOverBudget: 'Over 64 KiB', loadNoGit: 'No .git',
+      loadNotLoadedTip: 'Recent session in this workspace did not load native rules. Check if a preset without instruction loading (such as chat or minimal) was used, or if a session started in a subdirectory without .git.',
+      loadStaleTip: 'The rule file changed after the last session load. The updated rules will be read on the next message or in a new session.',
+      loadNoSessionTip: 'No active session with messages yet. Start a new session to load these rules.',
+      loadOverBudgetTip: 'File exceeds DSH’s default 64 KiB native loading budget; trailing content may be truncated.',
+      loadNoGitTip: 'No .git marker in this directory: sessions at the root read AGENTS.md, but sessions started in subdirectories will not walk up to it.',
     })
 
     async function post(payload, signal) {
@@ -210,6 +222,8 @@ window.__ModuleLoader__.load({
         pending: '', error: '', confirm: '', saved: false,
       }
       const dirty = () => Boolean(draft && (draft.needsCheck || draft.latest || draft.text !== draft.file.content))
+      const canClearExisting = (file, text) => Boolean(file?.revision && !text.trim())
+      const matchesDraft = (file, text) => file.content === text && !canClearExisting(file, text)
       function requireCheck() {
         draft = { ...draft, latest: null, needsCheck: true }
       }
@@ -235,7 +249,7 @@ window.__ModuleLoader__.load({
         update({ mode: 'card', preview: null, summary: summaryOf(file), saved: true })
       }
       function reconcile(file) {
-        if (file.content === draft.text) return { file, text: file.content, latest: null }
+        if (matchesDraft(file, draft.text)) return { file, text: file.content, latest: null }
         const latest = file.revision === draft.file.revision ? null : file
         return { file: draft.file, text: draft.text, latest }
       }
@@ -266,7 +280,7 @@ window.__ModuleLoader__.load({
             update({ pending: 'load', summary: null })
             const latest = await request({ action: 'load' }, controller.signal)
             if (controller !== active) return
-            if (latest.content === draft.text) return saved(latest)
+            if (matchesDraft(latest, draft.text)) return saved(latest)
             draft = reconcile(latest)
             update({ summary: summaryOf(latest) })
             return
@@ -322,8 +336,9 @@ window.__ModuleLoader__.load({
         save() {
           if (state.mode !== 'edit' || state.pending || !draft || draft.latest || draft.needsCheck) return
           const { file, text } = draft
-          if (text === file.content || fileBytes(text, file) > file.maxBytes) return
-          if (!text.trim() && file.content.trim() && state.confirm !== 'clear') return update({ confirm: 'clear' })
+          const clearingExisting = canClearExisting(file, text)
+          if ((text === file.content && !clearingExisting) || fileBytes(text, file) > file.maxBytes) return
+          if (clearingExisting && state.confirm !== 'clear') return update({ confirm: 'clear' })
           return run('save', 'edit', { base: file })
         },
         replace() {
@@ -452,6 +467,23 @@ window.__ModuleLoader__.load({
       if (link.interrupted) return 'checkLink'
       if (link.issue) return link.issue === 'changed' ? 'linkChanged' : 'linkUnreadable'
       return link.outdated ? 'outOfDate' : null
+    }
+    function linkHealth(link) {
+      if (linkStatus(link)) return { tags: [], warning: false, loaded: false, notes: [] }
+      const tags = []
+      const notes = []
+      let warning = false
+      let loaded = false
+      if (link.loadState === 'loaded') { tags.push('loadLoaded'); loaded = true }
+      else if (link.loadState === 'notLoaded') { tags.push('loadNotLoaded'); notes.push('loadNotLoadedTip'); warning = true }
+      else if (link.loadState === 'stale') { tags.push('loadStale'); notes.push('loadStaleTip') }
+      else if (link.loadState === 'noSession') { notes.push('loadNoSessionTip') }
+      if (link.oversizedBudget) { tags.push('loadOverBudget'); notes.push('loadOverBudgetTip'); warning = true }
+      if (link.noGit) {
+        notes.push('loadNoGitTip')
+        if (!loaded) tags.push('loadNoGit')
+      }
+      return { tags, warning, loaded: loaded && !warning, notes }
     }
     function reviewItems(items) {
       // A matching file can still be an external edit. Never hide an approval.
@@ -799,6 +831,7 @@ window.__ModuleLoader__.load({
       .lgi-page .lgi-assign:hover:enabled { color:var(--dsw-alias-brand-primary); border-color:transparent; background:transparent }
       .lgi-assign .lgi-chip { background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary) }
       .lgi-assign .lgi-chip[data-warning] { color:var(--dsw-alias-state-warn-primary) }
+      .lgi-assign .lgi-chip[data-loaded] { color:var(--dsw-alias-state-success-primary) }
       .lgi-assign .lgi-plus { display:grid; flex:none; place-items:center; height:24px; width:24px; color:var(--dsw-alias-brand-primary); border:1px dashed var(--dsw-alias-border-l2); border-radius:6px }
       .lgi-assign:hover .lgi-plus { border-color:currentColor }
       .lgi-page .lgi-empty { margin-top:16px; padding:28px 12px; text-align:center; color:var(--dsw-alias-label-secondary); border:1px dashed var(--dsw-alias-border-l2); border-radius:10px }
@@ -940,11 +973,12 @@ window.__ModuleLoader__.load({
         if (!pending) wasEditing.current = editing
       }, [editing, pending])
       const dirty = file && file.content !== text
+      const canClearExisting = Boolean(file?.revision && !text.trim())
       const target = latest || file
       const bytes = React.useMemo(() => fileBytes(text, target), [text, target])
       const overLimit = target && bytes > target.maxBytes
       const locked = Boolean(pending)
-      const blocked = !dirty || locked || overLimit || Boolean(needsCheck || latest || confirm)
+      const blocked = (!dirty && !canClearExisting) || locked || overLimit || Boolean(needsCheck || latest || confirm)
       if (!editing) {
         return h(React.Fragment, null,
           h('div', { className: 'lgi-toolbar' }, h('h2', null, t('native')),
@@ -1080,8 +1114,8 @@ window.__ModuleLoader__.load({
       const preview = state.preview?.id === doc.id
       const locked = Boolean(state.pending)
       const view = () => manager.read(doc.id, 'view')
-      const flagged = link => Boolean(linkStatus(link))
-      const links = [...doc.workspaces].sort((a, b) => Number(flagged(b)) - Number(flagged(a)))
+      const priority = link => linkStatus(link) ? 2 : linkHealth(link).warning ? 1 : 0
+      const links = [...doc.workspaces].sort((a, b) => priority(b) - priority(a))
       return h('article', { className: 'lgi-rule', 'aria-label': doc.name },
         h('div', { className: 'lgi-doc-head' },
           h('button', { type: 'button', className: 'lgi-doc-name', onClick: view, 'aria-expanded': preview, disabled: locked }, doc.name),
@@ -1097,8 +1131,16 @@ window.__ModuleLoader__.load({
           links.map(link => {
             const item = pathById.get(link.workspaceId)
             const status = linkStatus(link)
-            return h('span', { key: link.workspaceId, className: 'lgi-chip', title: item?.path, 'data-warning': status ? '' : undefined },
-              [item?.title || link.title || link.workspaceId, status && t(status), link.missing && link.outdated && t(link.interrupted ? 'checkLink' : 'outOfDate')].filter(Boolean).join(' · '))
+            const health = linkHealth(link)
+            const tip = [item?.path, ...health.notes.map(code => t(code))].filter(Boolean).join('\n')
+            return h('span', {
+              key: link.workspaceId, className: 'lgi-chip', title: tip || undefined,
+              'data-warning': status || health.warning ? '' : undefined,
+              'data-loaded': !status && health.loaded ? '' : undefined,
+            },
+              [item?.title || link.title || link.workspaceId, status && t(status),
+                link.missing && link.outdated && t(link.interrupted ? 'checkLink' : 'outOfDate'),
+                ...health.tags.map(code => t(code))].filter(Boolean).join(' · '))
           }),
           h('span', { className: 'lgi-plus' }, glyph(14, 'M5 12h14M12 5v14'))),
         preview && h('div', { className: 'lgi-preview' }, h(Preview, { text: state.preview.content, t })))

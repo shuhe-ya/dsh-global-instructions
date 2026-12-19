@@ -926,3 +926,199 @@ test('an interrupted first distribution keeps its original-absence provenance wh
   await assert.rejects(stat(f.file('a')), { code: 'ENOENT' })
   assert.deepEqual(await readdir(f.path('a')), [])
 })
+
+test('catalog reports read-only session load state, missing .git, and >64 KiB budget hints safely', async t => {
+  const f = await fixture(t)
+  await mkdir(join(f.path('a'), '.git'))
+  // Workspace b intentionally has no .git marker.
+  const sha1 = text => createHash('sha1').update(text).digest('hex')
+  const sessions = new Map()
+  const persistence = {
+    async open(id, mode) {
+      assert.equal(mode, 'read')
+      const rec = sessions.get(id)
+      if (!rec) throw new Error('missing session')
+      if (rec.fail) throw new Error('corrupt session')
+      return {
+        header: rec.header,
+        async read(offset = 0, length = 40) {
+          return { events: rec.events.slice(offset, offset + length) }
+        },
+        async close() {},
+      }
+    },
+  }
+  const lib = createLibrary(f.home, f.registry, undefined, () => persistence)
+  const saveAndAssign = async (name, content, ids) => {
+    const cat = await lib({ action: 'catalog' })
+    const rev = await lib({ action: 'review', change: { op: 'save', id: null, name, content, revision: cat.revision } })
+    const saved = await lib({ action: 'commit', token: rev.token, approvals: [] })
+    const assignRev = await lib({ action: 'review', change: { op: 'assign', id: saved.id, workspaceIds: ids, revision: saved.catalog.revision } })
+    return (await lib({ action: 'commit', token: assignRev.token, approvals: [] })).id
+  }
+
+  const text = 'RULE_CONTENT_V1\n'
+  const id = await saveAndAssign('ProbeDoc', text, ['a', 'b'])
+
+  // 1. No sessions yet -> noSession, and b has noGit while a does not.
+  f.entries.get('a').sessionIds = []
+  f.entries.get('b').sessionIds = []
+  let cat = await lib({ action: 'catalog' })
+  let links = cat.documents.find(d => d.id === id).workspaces
+  assert.equal(links.find(w => w.workspaceId === 'a').loadState, 'noSession')
+  assert.equal(links.find(w => w.workspaceId === 'a').noGit, undefined)
+  assert.equal(links.find(w => w.workspaceId === 'b').loadState, 'noSession')
+  assert.equal(links.find(w => w.workspaceId === 'b').noGit, true)
+
+  // 2. Skip empty/broken latest sessions and detect loaded match from tail delta.
+  sessions.set('s-broken', { fail: true })
+  sessions.set('s-empty', { header: { cwd: f.path('a'), createdAt: Date.now() }, events: [{ type: 'session/meta' }] })
+  const filler = Array.from({ length: 45 }, (_, i) => ({ type: 'assistant/message', seq: i + 2 }))
+  sessions.set('s-loaded', {
+    header: { cwd: f.path('a'), createdAt: Date.now() - 5000 },
+    events: [
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', baseline: true, baselineIdentity: JSON.stringify({ projectRoot: '.' }), changes: [{ action: 'set', scope: '.\u0000AGENTS.md', path: 'AGENTS.md', digest: sha1('old') }] } } },
+      ...filler,
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', changes: [{ action: 'replace', scope: '.\u0000AGENTS.md', path: 'AGENTS.md', digest: sha1(text) }] } } },
+    ],
+  })
+  // Workspace b has a chat/minimal-like session with user/assistant traffic but zero agent-instructions events.
+  // Set createdAt AFTER file mtime so the file already existed when this session started.
+  sessions.set('s-chat-preset', {
+    header: { cwd: f.path('b'), createdAt: Date.now() + 5000 },
+    events: [
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      { type: 'assistant/message', data: {} },
+    ],
+  })
+  f.entries.get('a').sessionIds = ['s-broken', 's-empty', 's-loaded']
+  f.entries.get('b').sessionIds = ['s-chat-preset']
+  cat = await lib({ action: 'catalog' })
+  links = cat.documents.find(d => d.id === id).workspaces
+  assert.equal(links.find(w => w.workspaceId === 'a').loadState, 'loaded')
+  assert.equal(links.find(w => w.workspaceId === 'b').loadState, 'notLoaded')
+
+  // 3. Updating document beyond 64 KiB marks stale + oversizedBudget.
+  const big = 'H\n' + 'x'.repeat(70000) + '\n'
+  const revBig = await lib({ action: 'review', change: { op: 'save', id, name: 'ProbeDoc', content: big, revision: cat.revision } })
+  await lib({ action: 'commit', token: revBig.token, approvals: [] })
+  cat = await lib({ action: 'catalog' })
+  const aAfter = cat.documents.find(d => d.id === id).workspaces.find(w => w.workspaceId === 'a')
+  assert.equal(aAfter.loadState, 'stale')
+  assert.equal(aAfter.oversizedBudget, true)
+})
+
+test('session probe handles monorepo subdirs, symlinked cwd, archived sessions, late baselines, stat eventCount and parent .git', async t => {
+  const f = await fixture(t)
+  const sha1 = text => createHash('sha1').update(text).digest('hex')
+  // Build monorepo/packages/app where .git lives in monorepo/
+  const monoRoot = join(f.root, 'monorepo')
+  const appDir = join(monoRoot, 'packages', 'app')
+  await mkdir(join(monoRoot, '.git'), { recursive: true })
+  await mkdir(appDir, { recursive: true })
+  // Symlink pointing to appDir, simulating header.cwd preserving symlink while workspace.path is canonical.
+  const appLink = join(f.root, 'app-link')
+  await symlink(appDir, appLink)
+  // Dangling .git symlink in workspace b should still report noGit.
+  await symlink(join(f.root, 'nonexistent-git'), join(f.path('b'), '.git'))
+
+  const realApp = await realpath(appDir)
+  f.entries.set('app', { id: 'app', title: 'App', path: realApp, sessionIds: [] })
+  const archivedSessionIds = ['s-archived']
+  const registry = {
+    get: id => f.entries.get(id),
+    list: () => [...f.entries.values()],
+    archivedSessionIds,
+  }
+  const sessions = new Map()
+  let statCalls = 0
+  const persistence = {
+    async stat(id) {
+      statCalls++
+      const rec = sessions.get(id)
+      return rec ? { header: rec.header, eventCount: rec.events.length } : undefined
+    },
+    async open(id, mode) {
+      assert.equal(mode, 'read')
+      const rec = sessions.get(id)
+      if (!rec) throw new Error('missing')
+      return {
+        header: rec.header,
+        async read(offset = 0, length = 40) {
+          return { events: rec.events.slice(offset, offset + length) }
+        },
+        async close() {},
+      }
+    },
+  }
+  const lib = createLibrary(f.home, registry, undefined, () => persistence)
+  const cat0 = await lib({ action: 'catalog' })
+  const text = 'MONOREPO_RULE_V1\n'
+  const revSave = await lib({ action: 'review', change: { op: 'save', id: null, name: 'Mono', content: text, revision: cat0.revision } })
+  const saved = await lib({ action: 'commit', token: revSave.token, approvals: [] })
+  const revAssign = await lib({ action: 'review', change: { op: 'assign', id: saved.id, workspaceIds: ['app', 'a', 'b'], revision: saved.catalog.revision } })
+  const assigned = await lib({ action: 'commit', token: revAssign.token, approvals: [] })
+
+  // 1. Archived session at head is skipped; monorepo baselineIdentity survives a later delta in head, and symlink cwd matches.
+  sessions.set('s-archived', {
+    header: { cwd: realApp, createdAt: Date.now() - 20000 },
+    events: [{ type: 'request/header' }, { type: 'assistant/message' }],
+  })
+  sessions.set('s-mono-active', {
+    header: { cwd: appLink, createdAt: Date.now() - 10000 },
+    events: [
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', baseline: true, baselineIdentity: JSON.stringify({ projectRoot: '../..' }), changes: [{ action: 'set', scope: 'packages/app\u0000AGENTS.md', path: 'packages/app/AGENTS.md', digest: sha1(text) }] } } },
+      // Follow-up delta without baselineIdentity must not clobber baselineIdentity.
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', changes: [{ action: 'set', scope: 'packages/app/sub\u0000AGENTS.md', path: 'packages/app/sub/AGENTS.md', digest: sha1('sub') }] } } },
+    ],
+  })
+  f.entries.get('app').sessionIds = ['s-archived', 's-mono-active']
+
+  // 2. Session with 45 prior events before late baseline after rule creation -> loaded (not falsely notLoaded).
+  const filler = Array.from({ length: 45 }, (_, i) => ({ type: i === 0 ? 'request/header' : 'assistant/message' }))
+  sessions.set('s-late-baseline', {
+    header: { cwd: f.path('a'), createdAt: Date.now() - 10000 },
+    events: [
+      ...filler,
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', baseline: true, baselineIdentity: JSON.stringify({ projectRoot: '.' }), changes: [{ action: 'set', scope: '.\u0000AGENTS.md', path: 'AGENTS.md', digest: sha1(text) }] } } },
+    ],
+  })
+  f.entries.get('a').sessionIds = ['s-late-baseline']
+
+  // 3. Session created BEFORE rules were assigned (has activity, no instructions yet, file mtime >= createdAt) -> stale, not notLoaded.
+  sessions.set('s-before-assign', {
+    header: { cwd: f.path('b'), createdAt: Date.now() - 60000 },
+    events: [{ type: 'request/header' }, { type: 'assistant/attempt' }],
+  })
+  f.entries.get('b').sessionIds = ['s-before-assign']
+
+  const cat = await lib({ action: 'catalog' })
+  const links = cat.documents.find(d => d.id === assigned.id).workspaces
+  const appLinkRow = links.find(w => w.workspaceId === 'app')
+  const aRow = links.find(w => w.workspaceId === 'a')
+  const bRow = links.find(w => w.workspaceId === 'b')
+  assert.equal(appLinkRow.loadState, 'loaded')
+  assert.equal(appLinkRow.noGit, undefined, 'parent monorepo .git should be recognized')
+  assert.equal(aRow.loadState, 'loaded')
+  assert.equal(bRow.loadState, 'stale')
+  assert.equal(bRow.noGit, true, 'dangling .git symlink must not count as a git marker')
+  assert.ok(statCalls >= 3, 'should use persistence.stat when available')
+
+  // 4. Tail scan must not stop early on a user-global ~/.dsh/AGENTS.md change before finding project AGENTS.md.
+  const middleEvents = Array.from({ length: 600 }, () => ({ type: 'assistant/message' }))
+  const tailEvents = Array.from({ length: 520 }, () => ({ type: 'assistant/message' }))
+  sessions.set('s-global-delta', {
+    header: { cwd: f.path('a'), createdAt: Date.now() - 10000 },
+    events: [
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', baseline: true, baselineIdentity: JSON.stringify({ projectRoot: '.' }), changes: [{ action: 'set', scope: '.\u0000AGENTS.md', path: 'AGENTS.md', digest: sha1('older') }] } } },
+      ...middleEvents,
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', changes: [{ action: 'replace', scope: '.\u0000AGENTS.md', path: 'AGENTS.md', digest: sha1(text) }] } } },
+      ...tailEvents,
+      { type: 'user/message', data: { source: { kind: 'agent-instructions', changes: [{ action: 'replace', scope: 'user-global\u0000AGENTS.md', path: '~/.dsh/AGENTS.md', digest: sha1('global') }] } } },
+    ],
+  })
+  f.entries.get('a').sessionIds = ['s-global-delta']
+  const cat2 = await lib({ action: 'catalog' })
+  assert.equal(cat2.documents.find(d => d.id === assigned.id).workspaces.find(w => w.workspaceId === 'a').loadState, 'loaded')
+})
+import { createHash } from 'node:crypto'

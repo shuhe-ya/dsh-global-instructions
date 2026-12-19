@@ -152,8 +152,33 @@ test('a nonzero byte count is neutral until blank or BOM-only content is checked
   await editor.save()
   assertCard(editor)
   assert.equal(editor.snapshot().summary.status, 'unset')
-  assert.equal(editor.snapshot().summary.size, 3)
-  assert.equal(await readFile(file, 'utf8'), '\uFEFF')
+  assert.equal(editor.snapshot().summary.size, 0)
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
+
+  // An existing BOM-only file can be cleared and removed from the editor, including across a conflict.
+  await writeFile(file, '\uFEFF')
+  await editor.beginEdit()
+  await editor.save()
+  assert.equal(editor.snapshot().confirm, 'clear')
+  await editor.save()
+  assertCard(editor)
+  assert.equal(editor.snapshot().summary.status, 'unset')
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
+
+  // Conflict where disk turned into a BOM-only file while user cleared does not silently skip removal.
+  await writeFile(file, 'old rules')
+  await editor.beginEdit()
+  editor.edit('')
+  await editor.save()
+  assert.equal(editor.snapshot().confirm, 'clear')
+  await writeFile(file, '\uFEFF')
+  await editor.save()
+  assert.equal(editor.snapshot().mode, 'edit')
+  assert.equal(Boolean(editor.snapshot().editor?.latest?.revision), true)
+  await editor.replace()
+  await editor.replace()
+  assertCard(editor)
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
 })
 
 test('a draft is hidden on the card, excluded from saved preview and rechecked on resume', async t => {
@@ -211,7 +236,8 @@ test('clear and discard need a fresh confirmation after closing or cancelling', 
   await editor.save()
   assertCard(editor)
   assert.equal(editor.snapshot().saved, true)
-  assert.equal(await readFile(file, 'utf8'), '')
+  assert.equal(editor.snapshot().summary.status, 'unset')
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' })
 })
 
 test('failed reads leave no stale preview or clean editor and allow retry', async t => {

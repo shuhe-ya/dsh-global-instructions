@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-global-instructions",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "license": "MIT",
   "description": "Manage native global instructions and assign a library of AGENTS.md documents to selected DSH workspaces.",
